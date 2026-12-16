@@ -1,0 +1,317 @@
+-- Snowpack 3D. Separate game-engine extension for Snow Anywhere! 1.3.1.
+-- No replacements for game files, ground models or the original mod.
+local M = {}
+local clumps = require('snowpack/clumps')
+local powder = require('snowpack/powder')
+local field = require('snowpack/field')
+local body = require('snowpack/body')
+local mesh = require('snowpack/mesh')
+local surface = require('snowpack/surface')
+local abs, min, max = math.abs, math.min, math.max
+local ownPath = '/lua/ge/extensions/snowpackLayer.lua'
+local basePath = '/lua/ge/extensions/snowWeather/core.lua'
+local startWheels = 'extensions.load("snowpackWheels") if snowpackWheels then snowpackWheels.setActive(true,true) end'
+local stopWheels = 'if snowpackWheels then snowpackWheels.setActive(false) end'
+local active, suspended, failed = false, false, false
+local interval, lifetime, targetCm, drag = 0, 600, nil, 1
+local configPath='/settings/snowpack3D.json'
+local function automaticDepth(level)
+  return 15 * (0.10 + 0.90 * (max(0,min(1,level)-0.24)/0.76)^1.42)
+end
+local vid, signature, centre, depth, roadStage
+local viewRange=190
+local prev, dirty, reports, presses, lastDrag = {}, {}, 0, 0, 0
+local simClock, lastReport = 0, 0
+local function finite(n) return type(n)=='number' and n > -1e7 and n < 1e7 end
+
+-- The companion batches its collision changes until the map is ready.
+-- Limit the guard to the actual rebuild, leave the engine API untouched,
+-- and restore the parent's callback when the 3D layer goes away.
+local shared, prior, guard
+local function detach()
+  if shared and shared.safeCall == guard then shared.safeCall = prior end
+  shared, prior, guard = nil, nil, nil
+end
+
+local function release()
+  body.reset()
+  clumps.reset()
+  local id = vid
+  vid, prev, centre, lastDrag = nil, {}, nil, 0
+  if id and be then
+    local v = be:getObjectByID(id)
+    if v then v:queueLuaCommand(stopWheels) end
+  end
+end
+
+local function stop(full)
+  active, signature, dirty = false, nil, {}
+  detach()
+  release()
+  field.reset()
+  mesh.reset(full)
+end
+
+local function fault(err)
+  failed = true
+  log('E','snowpackLayer','Stopped 3D layer: '..tostring(err))
+  pcall(stop, false)
+end
+
+local function attach()
+  local helpers = require('snowWeather/util')
+  local original = assert(helpers.safeCall, 'missing collision callback')
+  local function protectedCall(label, fn, ...)
+    if label == 'collision reload' and active and guard == protectedCall then
+      local ok, err = pcall(function() mesh.beforeCollision() clumps.beforeCollision() end)
+      if not ok then fault(err) end
+      local result,detail=original(label,fn,...)
+      if ok and mesh.afterCollision then
+        local restored,msg=pcall(mesh.afterCollision)
+        if not restored then fault(msg) end
+      end
+      return result,detail
+    end
+    return original(label,fn,...)
+  end
+  shared, prior, guard = helpers, original, protectedCall
+  helpers.safeCall = protectedCall
+end
+
+local function configuration()
+  if suspended or failed or not (snowWeather_core and be and scenetree.MissionGroup) then return end
+  if not (FS:fileExists(ownPath) and FS:fileExists(basePath)) then return end
+  -- Read the same loaded settings table as the parent mod. No writes, UI
+  -- events, or update checks. Wait for the parent to apply the actual snow.
+  local s = require('snowWeather/settings').values
+  local ground = require('snowWeather/ground')
+  if not (s and s.modEnabled and s.enabled and ground.appliedStage() >= 4) then return end
+  local level = min(1, tonumber(s.snowLevel) or 0)
+  if level < 0.23 or targetCm == 0 then return end
+  local roads = snowWeather_nature and snowWeather_nature.getRoadStage() or 0
+  -- The parent's material stage can lag a level switch. Its explicit
+  -- road mode controls the 3D cover, independent of DecalRoad timing.
+  if s.roadMode=='snow' then roads=5
+  elseif s.roadMode=='clear' then roads=0
+  elseif s.roadMode=='ploughed' then roads=min(2,roads) end
+  local amount = (targetCm or automaticDepth(level))*0.01
+  lifetime = min(1800, max(10, tonumber(s.trackSeconds) or 600))
+  return amount, roads
+end
+
+local function sync()
+  local metres, roads = configuration()
+  if not metres then
+    if active then stop(false) end
+    return
+  end
+  local id = string.format('%.4f-%d', metres, roads)
+  if id ~= signature then
+    if active then stop(false) end
+    attach()
+    mesh.start(metres, roads, viewRange)
+    active, signature, depth, roadStage = true, id, metres, roads
+    reports, presses, lastDrag = 0, 0, 0
+    log('I','snowpackLayer',string.format('3D cover %.1f cm, road stage %d', metres*100, roads))
+  end
+end
+
+-- Vehicle Lua messages can arrive one simulation step behind GE. Translate
+-- both sets of contact points by the same measured origin delta. Never
+-- extrapolate past the current position or link a reset to a previous run.
+local function align(v,packet,origin,stride)
+  if type(origin)~='table' or not (finite(origin[1]) and finite(origin[2]) and finite(origin[3])) then return end
+  local p=v:getPosition()
+  local dx,dy,dz=p.x-origin[1],p.y-origin[2],p.z-origin[3]
+  if dx*dx+dy*dy>64 or abs(dz)>1.3 then return end
+  for i=1,#packet,stride do
+    if finite(packet[i+1]) and finite(packet[i+2]) and finite(packet[i+3]) then
+      packet[i+1],packet[i+2],packet[i+3]=packet[i+1]+dx,packet[i+2]+dy,packet[i+3]+dz
+    end
+  end
+end
+local function contacts(id, packet, origin)
+  if not active or not vid or id ~= vid or type(packet) ~= 'table' or #packet%7 ~= 0 or #packet > 448 then return end
+  local v = be:getObjectByID(vid)
+  if not v then return end
+  local now, forces, peak = {}, {}, 0
+  align(v,packet,origin,7)
+  local elapsed=simClock-lastReport
+  if elapsed>0.32 then prev={} end
+  local speed=v.getVelocity and vec3(v:getVelocity()):length() or 0
+  local span=min(10,max(5,speed*elapsed*1.3+0.5))
+  lastReport, reports = simClock, reports+1
+  for i = 1, #packet, 7 do
+    local wheel, x, y, z, width, load, slip = packet[i],packet[i+1],packet[i+2],packet[i+3],packet[i+4],packet[i+5],packet[i+6]
+    if finite(wheel) and wheel%1==0 and finite(x) and finite(y) and finite(z)
+      and finite(width) and finite(load) and load>30 and finite(slip) then
+      local h, mask = surface.contact(x,y,z)
+      if h then
+        if mesh.confirm then mesh.confirm(x,y,h) end
+        local old = prev[wheel]
+        local distance = old and ((x-old.x)^2+(y-old.y)^2) or 0
+        if old and (distance > span*span or abs(h-old.z)>1.8) then old = nil end
+        local fresh = field.looseness(x,y,h)
+        local localDepth = depth*powder.factor(x,y)
+        clumps.contact(wheel,x,y,h,width,slip,localDepth*mask,fresh)
+        local strength = min(1,localDepth/0.15) * mask * drag * (0.08 + 0.92*fresh)
+        if strength>0 then
+          forces[#forces+1] = string.format('[%d]=%.4f',wheel,strength)
+          peak = max(peak,strength)
+        end
+        if not old or distance > 0.025^2 or (slip>1.3 and simClock-old.time>0.08)
+            or simClock-old.time > min(1,lifetime*0.02) then
+          local a = old or {x=x, y=y, z=h}
+          field.press(a.x,a.y,a.z,x,y,h,width,load,slip,dirty,span)
+          presses = presses+1
+          now[wheel] = {x=x, y=y, z=h, time=simClock}
+        else
+          now[wheel] = old
+        end
+      end
+    end
+  end
+  prev, lastDrag = now, peak
+  v:queueLuaCommand('if snowpackWheels then snowpackWheels.resistance({'..table.concat(forces,',')..'}) end')
+end
+
+function M.receive(id, packet,origin)
+  local ok, err = pcall(contacts,id,packet,origin)
+  if not ok then fault(err) end
+end
+
+local function underside(id,packet,origin)
+  if not active or not vid or id~=vid or type(packet)~='table' or #packet>1024 then return end
+  local v=be:getObjectByID(vid)
+  if not v then return end
+  align(v,packet,origin,4)
+  body.receive(packet,depth,dirty,simClock)
+end
+function M.receiveBody(id,packet,origin)
+  local ok,err=pcall(underside,id,packet,origin)
+  if not ok then fault(err) end
+end
+
+local function tick(dt, sim)
+  if failed or suspended then return end
+  interval = interval - (dt or 0)
+  if interval <= 0 then
+    interval = 0.25
+    sync()
+  end
+  if not active then return end
+  sim = max(0,sim or 0)
+  simClock = simClock+sim
+  field.advance(sim, lifetime)
+  local v = be:getPlayerVehicle(0)
+  if not v then
+    stop(false)
+    return
+  end
+  local id = v:getID()
+  if vid ~= id then
+    release()
+    vid = id
+    v:queueLuaCommand(startWheels)
+  end
+  local p = v:getPosition()
+  if not (finite(p.x) and finite(p.y) and finite(p.z)) then return end
+  if centre and (abs(centre.z-p.z)>2.5 or (centre.x-p.x)^2+(centre.y-p.y)^2>225) then
+    -- Teleported or changed decks. Reprobe the ground, retain tyre history.
+    mesh.start(depth,roadStage,viewRange)
+    prev = {}
+    body.reset()
+    clumps.reset()
+  end
+  centre = {x=p.x,y=p.y,z=p.z}
+  mesh.update(p.x,p.y,p.z,dirty,dt,sim)
+  clumps.update(v,sim)
+end
+
+-- BeamNG invokes onUpdate before the physics step. Submit the surface and
+-- attachments together after physics, using the same pose as the renderer.
+function M.onPreRender(dtReal, dtSim)
+  local ok, err = pcall(tick,dtReal,dtSim)
+  if not ok then fault(err) end
+end
+
+function M.status()
+  local count, builds, farCount, queued, trailCount, tris, core = mesh.stats()
+  return {active=active, coreReady=core, triangles=tris, meshes=count, builds=builds, reports=reports, presses=presses,
+    range=viewRange, clumps=clumps.count(), bodyPresses=body.count(), distant=farCount or 0, queued=queued or 0, trails=trailCount or 0,
+    lastDrag=lastDrag, tiles=field.count(), depthCm=active and depth*100 or 0, failed=failed}
+end
+
+-- Optional per-session overrides from the GE Lua console.
+function M.setRange(metres)
+  if not finite(metres) then return end
+  local r=metres<=0 and 0 or min(260,max(65,metres))
+  if r==viewRange then return end
+  viewRange=r
+  if active then mesh.start(depth,roadStage,viewRange) end
+end
+function M.setDepth(cm)
+  if finite(cm) then
+    targetCm = min(100,max(0,cm))
+    interval = 0
+  end
+end
+-- Persistent UI setting is separate from the parent's file. By default
+-- keep the original stage-based depth until a manual depth is chosen.
+function M.getSnowDepth()
+  if targetCm~=nil then return targetCm end
+  local level=snowWeather_core and tonumber(require('snowWeather/settings').values.snowLevel) or 1
+  return math.floor(automaticDepth(level>=0.23 and level or 1)+0.5)
+end
+function M.setSnowDepth(cm)
+  if not finite(cm) then return end
+  M.setDepth(math.floor(cm+0.5))
+  jsonWriteFile(configPath,{depthCm=targetCm},true)
+  return targetCm
+end
+function M.setDrag(value)
+  if finite(value) then drag = min(1,max(0,value)) end
+end
+local function restart()
+  failed, suspended, interval = false, false, 0
+end
+local function cleanup()
+  suspended = true
+  stop(true)
+end
+function M.onExtensionLoaded()
+  setExtensionUnloadMode(M, 'manual')
+  mesh.reset(true)
+  clumps.reset()
+  if jsonReadFile and FS:fileExists(configPath) then
+    local ok,s=pcall(jsonReadFile,configPath)
+    if ok and type(s)=='table' and finite(s.depthCm) then M.setDepth(s.depthCm) end
+  end
+  restart()
+  log('I','snowpackLayer','Snowpack 3D loaded')
+end
+function M.onVehicleDestroyed(id)
+  if vid==id then
+    vid, prev, centre, lastDrag = nil, {}, nil, 0
+    body.reset()
+    clumps.reset()
+  end
+end
+function M.onVehicleResetted(id)
+  if id==vid then
+    release()
+    if active then mesh.start(depth,roadStage,viewRange) end
+  end
+end
+M.onVehicleSpawned = M.onVehicleResetted
+function M.onModDeactivated()
+  if not FS:fileExists(ownPath) or not FS:fileExists(basePath) then stop(true) end
+end
+function M.onModActivated() failed, interval = false, 0 end
+M.onClientPreStartMission = cleanup
+M.onClientPostStartMission = restart
+M.onClientEndMission = cleanup
+M.onEditorActivated = cleanup
+M.onEditorDeactivated = restart
+M.onExtensionUnloaded = cleanup
+return M
