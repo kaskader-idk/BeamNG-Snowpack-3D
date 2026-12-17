@@ -30,6 +30,17 @@ local prev, dirty, reports, presses, lastDrag = {}, {}, 0, 0, 0
 local simClock, lastReport = 0, 0
 local function finite(n) return type(n)=='number' and n > -1e7 and n < 1e7 end
 
+-- World heading of a vehicle as a unit vector, or nil while it is unknown.
+local function heading(v)
+  if not (v and v.getDirectionVector) then return end
+  local d = v:getDirectionVector()
+  if not d then return end
+  local x, y = d.x or 0, d.y or 0
+  local len = math.sqrt(x*x+y*y)
+  if len < 1e-4 then return end
+  return x/len, y/len
+end
+
 -- The companion batches its collision changes until the map is ready.
 -- Limit the guard to the actual rebuild, leave the engine API untouched,
 -- and restore the parent's callback when the 3D layer goes away.
@@ -212,7 +223,11 @@ local function underside(id,packet,origin)
   if not v then return end
   align(v,packet,origin,4)
   local _,heights=body.receive(packet,depth,dirty,simClock,id)
-  if id==vid and heights and clumps.sweep then clumps.sweep(packet,heights) end
+  if id==vid and heights and clumps.sweep then
+    -- The shove needs the nose and the heading, which only the layer knows.
+    packet.hx,packet.hy=heading(v)
+    clumps.sweep(packet,heights)
+  end
   if heights then
     local points={}
     for node,z in pairs(heights) do

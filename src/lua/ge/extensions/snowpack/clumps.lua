@@ -7,6 +7,10 @@ local stations, group, hidden, count, failed = {}, nil, 0, 0, false
 local cfg
 
 local coats, sprayClock = nil,0
+-- The block of snow the car shoves ahead of itself. It travels with the nose
+-- at walking pace and sheds sideways as it loses ground, which is the part
+-- the ground lattice cannot show: a lump that moves instead of a shape.
+local shove={at=-math.huge,age=1,gain=0,mesh=nil,side=0}
 local lastVelocity,inertia
 local waveZ,waveAge,waveGain=-math.huge,1,0
 local function part()
@@ -150,6 +154,44 @@ local function bodyDeposit(p,s,phase)
     patch(p,vec3(x,y,-.016*k*rnd()),down,axis,
       s.width*(.07+.09*rnd()),.026+.020*rnd()*k,.034+.026*rnd()*k,i+phase,nil,
       {k1=.2*rnd()+.04,k2=.16*rnd()+.02,phase=rnd()*6.28})
+  end
+end
+
+-- One rounded lump with a broken, irregular outline. `wob` grows the rim
+-- unevenly so it reads as a clump of snow and not as a ball.
+local function lump(p,radius,height,seed,flatten)
+  local n=12
+  local centre=vertex(p,vec3(0,0,height),vec3(0,0,1))
+  local rings={}
+  for ring=1,3 do
+    local t=ring/3
+    rings[ring]={}
+    for i=0,n-1 do
+      local angle=math.pi*2*i/n
+      local f=1+.22*sin(3*angle+seed)+.14*sin(5*angle+.7*seed)
+      local rr=radius*t*f
+      local z=height*(1-t*t)*(1-.35*flatten)
+      rings[ring][i+1]=vertex(p,vec3(rr*cos(angle),rr*sin(angle),z),
+        vec3(cos(angle)*.85,sin(angle)*.85,.45):normalized())
+    end
+  end
+  for i=1,n do
+    local j=i%n+1
+    face(p,centre,centre+j,centre+i)
+  end
+  local base=#p.verts
+  local bottom=vertex(p,vec3(0,0,-.02),vec3(0,0,-1))
+  for ring=1,2 do
+    local a,b=rings[ring],rings[ring+1]
+    for i=1,n do
+      local j=i%n+1
+      face(p,a[i],b[i],b[j])
+      face(p,a[i],b[j],a[j])
+    end
+  end
+  for i=1,n do
+    local j=i%n+1
+    face(p,rings[3][i],bottom,rings[3][j])
   end
 end
 
@@ -503,6 +545,15 @@ function M.sweep(packet,heights)
     end
   end
   waveZ,waveAge,waveGain=peak+min(.22,.0012*speed*speed),0,gain
+  -- The shove is the same event seen from outside the ground lattice.
+  if gain>0 and peak>-math.huge then
+    shove.at,shove.age,shove.gain=core_clock and core_clock() or os.clock(),0,gain
+    local hx,hy=tonumber(packet.hx),tonumber(packet.hy)
+    if hx and hy and hx*hx+hy*hy>.25 then
+      local n=math.sqrt(hx*hx+hy*hy)
+      shove.hx,shove.hy=hx/n,hy/n
+    end
+  end
 end
 
 function M.contact(id,x,y,h,width,slip,depth,fresh)
@@ -514,6 +565,45 @@ function M.contact(id,x,y,h,width,slip,depth,fresh)
   end
   s.age,s.slip,s.powder = 0,min(25,abs(slip)),min(1,depth/.14)*(.2+.8*fresh)
   s.height=depth*(.08+.92*fresh)
+end
+
+-- The lump in front of the car. It is placed from the car's own position
+-- and heading, slides towards one side while it lasts and is put down
+-- (and forgotten) once it has left the nose. No re-tessellation: one mesh,
+-- only moved, rotated and scaled.
+local function shoveStep(pos,velocity,dt)
+  local m=shove.mesh
+  shove.age=shove.age+dt
+  if not m or shove.age>1.15 or shove.gain<=0 or not (shove.hx and shove.hy) then
+    if m then m:setHidden(true) end
+    return
+  end
+  local speed=min(30,velocity:length())
+  if speed<.4 then return end
+  local fade=1-shove.age/1.15
+  -- Built once, on first use: a lump with a broken outline, roughly the
+  -- width of a tyre. Building it costs one upload, moving it none.
+  if not m then
+    local p=part()
+    local seed=(shove.hx or 0)*13.7+(shove.hy or 0)*7.3
+    lump(p,.34,.30,seed,0)
+    m=upload(p)
+    shove.mesh=m
+  end
+  -- Shedding to the side: which side is decided once per shove and kept,
+  -- so the lump does not flicker across the nose.
+  if shove.side==0 then shove.side=((pos.x+pos.y)*.37)%2<1 and -1 or 1 end
+  local side=shove.side
+  local drift=shove.age*min(1.5,.35+.06*speed)*side
+  local ahead=min(2.2,.55+.16*speed)
+  local x=pos.x+shove.hx*ahead-shove.hy*drift
+  local y=pos.y+shove.hy*ahead+shove.hx*drift
+  local ground=pos.z
+  local z=ground-.25+min(.5,.12*shove.gain)*fade
+  local scale=(.5+.5*fade)*min(1.6,.55+.5*min(1,shove.gain/6))
+  m:setPosRot(x,y,z,0,0,0,1)
+  m:setScale(vec3(scale,scale,scale))
+  m:setHidden(false)
 end
 
 local function tick(v,dt)
@@ -533,6 +623,7 @@ local function tick(v,dt)
   local camera=core_camera and core_camera.getPosition or getCameraPosition
   local near = hidden==0 and (not camera or (vec3(camera())-pos):squaredLength()<55^2)
   local orient,vd,canBuild = nil,nil,true
+  shoveStep(pos,velocity,dt)
   local top,plunge=-math.huge,waveAge<.16 and waveGain or 0
   waveAge=waveAge+dt
   local storm=c.snowfall and min(1,max(0,c.intensity or 0)) or 0
@@ -605,6 +696,7 @@ function M.reset()
   lastVelocity,inertia=nil,nil
   coats,sprayClock=nil,0
   waveZ,waveAge,waveGain=-math.huge,1,0
+  shove={at=-math.huge,age=1,gain=0,mesh=nil,side=0}
   stations,group,hidden,count,failed = {},nil,0,0,false
   local old = scenetree and scenetree.findObject and scenetree.findObject(GROUP)
   if old then old:delete() end
