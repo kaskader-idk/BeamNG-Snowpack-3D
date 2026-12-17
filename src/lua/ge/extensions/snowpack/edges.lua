@@ -187,39 +187,103 @@ local function overpass(pool,n,step,roof,depth)
   return deck,M.close(d,n)
 end
 
--- Partition existing faces. No second co-planar surface, UV reset or
--- extra pass for tiles with only one material.
-local function slush(pool,n,stains)
+-- Project the slush boundary through the triangles instead of tinting
+-- whole squares. Keep the original lattice for skirts, eaves and tracks.
+-- Both materials use the same cuts so a tyre can cross without a crack.
+local function slush(pool,stains)
   if not stains then return end
   local p=pool.part
-  local q=pool.mixed
-  if not q then
-    q={material=M.silt,verts=p.verts,uvs=p.uvs,normals=p.normals,faces={}}
-    pool.mixed=q
+  local src=p.faces
+  local limit=.36
+  local pale,dark=false,false
+  for i=1,#src do
+    if stains[src[i].v+1]>limit then dark=true else pale=true end
+    if pale and dark then break end
   end
-  local src,dst=p.faces,q.faces
-  local pale,dark=0,0
-  for i=1,#src,6 do
-    local k=src[i].v+1
-    -- One subtle tint across the whole maintained road. Thresholding
-    -- individual ruts aliases into a saw-tooth pattern at distance.
-    local dim=stains[k]+stains[k+1]+stains[k+n+1]+stains[k+n+2]>.48
-    local faces,size=dim and dst or src,dim and dark or pale
-    for j=0,5 do faces[size+j+1]=src[i+j] end
-    if dim then dark=dark+6 else pale=pale+6 end
+  if not dark then return end
+  if not pale then p.material=M.silt return end
+
+  local split=pool.mixed
+  if not split then
+    local v,n,u={},{},{}
+    local function part()
+      return {verts=v,normals=n,uvs=u,faces={}}
+    end
+    split={clean=part(),road=part(),cuts={}}
+    pool.mixed=split
+    for k=1,#p.verts do
+      v[k],n[k],u[k]=p.verts[k],p.normals[k],p.uvs[k]
+    end
   end
-  if dark==0 then return end
-  if pale==0 then p.material=M.silt return end
-  for i=#src,pale+1,-1 do src[i]=nil end
-  for i=#dst,dark+1,-1 do dst[i]=nil end
-  return q
+  local clean,road=split.clean,split.road
+  clean.material,road.material=p.material,M.silt
+  clean.count,road.count=0,0
+  local v,n,u=clean.verts,clean.normals,clean.uvs
+  local base,count=#p.verts,0
+  local shared={}
+  local function cut(a,b)
+    if b.v<a.v then a,b=b,a end
+    local i,j=a.v+1,b.v+1
+    if stains[i]==limit then return a end
+    if stains[j]==limit then return b end
+    local key=a.v*base+b.v
+    if shared[key] then return shared[key] end
+    local t=(limit-stains[i])/(stains[j]-stains[i])
+    local r=1-t
+    count=count+1
+    local k=base+count
+    local q=split.cuts[count]
+    if not q then
+      q={p={},n={},u={},id={v=k-1,n=k-1,u=k-1}}
+      split.cuts[count]=q
+    end
+    v[k],n[k],u[k]=q.p,q.n,q.u
+    local s,e=v[i],v[j]
+    q.p.x,q.p.y,q.p.z=s.x*r+e.x*t,s.y*r+e.y*t,s.z*r+e.z*t
+    s,e=n[i],n[j]
+    local x,y,z=s.x*r+e.x*t,s.y*r+e.y*t,s.z*r+e.z*t
+    local f=1/math.sqrt(max(1e-12,x*x+y*y+z*z))
+    q.n.x,q.n.y,q.n.z=x*f,y*f,z*f
+    q.u.u,q.u.v=u[i].u*r+u[j].u*t,u[i].v*r+u[j].v*t
+    shared[key]=q.id
+    return q.id
+  end
+  local function emit(part,a,b,c)
+    if a==b or b==c or c==a then return end
+    local f,i=part.faces,part.count
+    f[i+1],f[i+2],f[i+3]=a,b,c
+    part.count=i+3
+  end
+  for i=1,#src,3 do
+    local a,b,c=src[i],src[i+1],src[i+2]
+    local x,y,z=stains[a.v+1]>limit,stains[b.v+1]>limit,stains[c.v+1]>limit
+    if x==y and y==z then
+      emit(x and road or clean,a,b,c)
+    else
+      -- Rotate to the lone vertex without changing the front face.
+      if x==y then a,b,c,x=c,a,b,z elseif x==z then a,b,c,x=b,c,a,y end
+      local ab,ac=cut(a,b),cut(a,c)
+      local other=x and clean or road
+      emit(x and road or clean,a,ab,ac)
+      emit(other,ab,b,c)
+      emit(other,ab,c,ac)
+    end
+  end
+  for k=#v,base+count+1,-1 do v[k],n[k],u[k]=nil,nil,nil end
+  for k=#clean.faces,clean.count+1,-1 do clean.faces[k]=nil end
+  for k=#road.faces,road.count+1,-1 do road.faces[k]=nil end
+  if clean.count==0 then p.material=M.silt return end
+  if road.count==0 then return end
+  pool.lod[1][1]=clean
+  return road
 end
 
 function M.finish(pool,n,step,stains,roof,depth)
   local parts=pool.lod[1]
+  parts[1]=pool.part
   for i=#parts,2,-1 do parts[i]=nil end
   local deck,side=overpass(pool,n,step,roof,depth)
-  local dark=slush(pool,n,stains)
+  local dark=slush(pool,stains)
   parts[#parts+1]=M.close(pool,n)
   parts[#parts+1]=dark
   parts[#parts+1]=deck

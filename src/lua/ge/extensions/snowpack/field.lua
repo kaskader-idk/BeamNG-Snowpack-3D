@@ -15,7 +15,8 @@ end
 M.smooth = smooth
 
 local tiles, count, clock, serial = {}, 0, 0, 0
-local transfer, nominal, blade
+local transfer, nominal, blade, wake
+function M.onChange(fn) wake=fn end
 local refs, ids, deltas = {}, {}, {}
 function M.reset()
   tiles, count, clock, serial = {}, 0, 0, 0
@@ -41,6 +42,7 @@ local function evict(victim, dirty)
             local p=j*SIDE+i+1
             other.amount[p] = nil
             if other.packed then other.packed[p] = nil end
+            if other.bed then other.bed[p] = nil end
           end
         end
         dirty[k] = true
@@ -59,7 +61,8 @@ local function obtain(k, dirty)
       evict(victim, dirty)
       count = count - 1
     end
-    t = {amount = {}, at = {}, z = {}}
+    local tx=floor(k/16777216+.5)
+    t = {amount = {}, at = {}, z = {}, gx=tx*N, gy=(k-key(tx,0))*N}
     tiles[k], count = t, count + 1
   end
   serial = serial + 1
@@ -86,6 +89,9 @@ function M.beginTransfer(depth,plough)
   transfer,nominal,blade=0,depth,plough
 end
 local function write(t,p,z,value,change)
+  if t.bed and t.bed[p] then
+    t.bed[p]=abs(t.z[p]-z)<=.58 and t.bed[p]*max(0,1-(clock-t.at[p])) or nil
+  end
   local packed=t.packed
   if packed and packed[p] then
     packed[p]=abs(t.z[p]-z)<=.58 and packed[p]*max(0,1-(clock-t.at[p])) or nil
@@ -95,16 +101,28 @@ local function write(t,p,z,value,change)
     refs[transfer],ids[transfer],deltas[transfer]=t,p,change
   end
   t.amount[p], t.z[p], t.at[p] = value,z,clock
+  if wake and change and abs(change)>.001 then
+    local x,y=(p-1)%SIDE,floor((p-1)/SIDE)
+    if x<N and y<N then wake(t.gx+x,t.gy+y) end
+  end
 end
-function M.settle(removed,placed)
+function M.settle(removed,placed,collect)
   -- The banks carry up to 2.6 times their own volume in powder. The
   -- remainder packs into the floor of the rut, proportional to each cut.
   local extra=max(0,removed-placed)
+  local captured=collect and min(extra,max(0,collect(extra) or 0)) or 0
+  extra=extra-captured
   local banks=min(extra,1.6*placed)
   local above=placed>0 and banks/placed or 0
   local below=removed>0 and (extra-banks)/removed or 0
   for i=1,transfer do
     local t,p,q=refs[i],ids[i],deltas[i]
+    -- Retain the compressed floor beneath any later avalanche. New
+    -- grains that land in a rut are mobile even below the virgin level.
+    if q<0 and t.amount[p]<0 then
+      if not t.bed then t.bed={} end
+      t.bed[p]=min(t.bed[p] or 0,t.amount[p])
+    end
     local delta=q>0 and q*above or -q*below
     if delta>0 then
       if not t.packed then t.packed={} end
@@ -113,6 +131,56 @@ function M.settle(removed,placed)
     refs[i]=nil
   end
   transfer,nominal,blade=nil,nil,nil
+  return captured
+end
+
+-- Loose snow slides over an anchored compacted layer. All copies of
+-- a shared edge must move together, even across negative tile corners.
+function M.column(i,j,z)
+  local tx,ty=floor(i/N),floor(j/N)
+  local t=tiles[key(tx,ty)]
+  if not t then return 0,0 end
+  local p=1+(j-ty*N)*SIDE+i-tx*N
+  if not t.amount[p] or abs(t.z[p]-z)>.58 then return 0,0 end
+  local age=max(0,1-clock+t.at[p])
+  return t.amount[p]*age,(t.packed and t.packed[p] or 0)*age,(t.bed and t.bed[p] or 0)*age
+end
+function M.setColumn(i,j,z,value,dirty)
+  for y=ceil(j/N)-1,floor(j/N) do
+    for x=ceil(i/N)-1,floor(i/N) do
+      local k=key(x,y)
+      write(obtain(k,dirty),1+(j-y*N)*SIDE+i-x*N,z,value)
+      dirty[k]=true
+    end
+  end
+end
+
+-- Reconstruct the visible surface from a compact radial footprint. A
+-- point sample at every other vertex aliases a 20 cm tread into teeth.
+-- Use identical world neighbours for both LODs and both sides of a seam.
+function M.filtered(t,p,z,depth)
+  local v=read(t,p,z)
+  -- Keep the tread legible in a thin cover even at the 16 cm LOD.
+  local blend=min(1,1.8*depth)
+  local x,y=(p-1)%SIDE,floor((p-1)/SIDE)
+  if x==0 or x==N or y==0 or y==N then
+    if v==0 then return 0 end
+    x,y=x+t.gx,y+t.gy
+    local sum=0
+    for j=-1,1 do
+      for i=-1,1 do
+        if i~=0 or j~=0 then
+          sum=sum+M.column(x+i,y+j,z)*((i==0 or j==0) and 2 or 1)
+        end
+      end
+    end
+    return v+blend*(sum-12*v)/20
+  end
+  local l,r=p-SIDE,p+SIDE
+  if v==0 and not (t.amount[p-1] or t.amount[p+1] or t.amount[l] or t.amount[r]) then return 0 end
+  local cross=read(t,p-1,z)+read(t,p+1,z)+read(t,l,z)+read(t,r,z)
+  local diagonal=read(t,l-1,z)+read(t,l+1,z)+read(t,r-1,z)+read(t,r+1,z)
+  return v+blend*(2*cross+diagonal-12*v)/20
 end
 
 -- Resistance samples the *previous* shape, so the axle behind a front tyre
@@ -138,7 +206,7 @@ end
 
 -- Sweep a tyre or body footprint along a measured segment in lattice units.
 -- Neighbouring tiles both store their common edge, including negative coords.
-local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cutB, transport, maxSpan, thickA, thickB, light, size, lateral)
+local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cutB, transport, maxSpan, thickA, thickB, light)
   thickA, thickB = thickA or 1, thickB or thickA or 1
   ax, ay, bx, by = ax / STEP, ay / STEP, bx / STEP, by / STEP
   local dx, dy, dz = bx - ax, by - ay, bz - az
@@ -159,22 +227,8 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
   local crown = transport and min(1.35,(blade and .38 or .31)/max(.01,nominal or thickB))
   local lift = not cutA and width*imprint/(2*shoulder*STEP*1.4)
   local reach = r + shoulder
-  -- A vehicle pushes a wave ahead of its whole front, not just ahead of one
-  -- tyre, and throws most of it out to the sides. `size` is the half width
-  -- of the body in metres, `lateral` how much of the displaced snow goes
-  -- sideways instead of straight ahead.
-  local lead = not cutA and inv > 0 and width < .45
-  local crownCap = 0
-  if lead then
-    local body = max(0, size or 1.1)
-    local ahead = min(1.8, max(.6, body * .45))
-    shoulder = shoulder + (ahead / STEP - shoulder) * .8
-    -- The crest is as high as the snow is deep in front of the car: that is
-    -- what a real bumper ploughs up. Never more than a hand and a half.
-    local snow = clamp(thickA or 1, 0, 1.6)
-    crownCap = min(.42, .16 + .20 * snow) * (1 - .45 * (lateral or .7))
-    lift = width * imprint / (2 * shoulder * STEP * 1.4) * (1 - (lateral or .7))
-  end
+  -- The chassis wave is handled by body.moveGroup. Match the tyre
+  -- kernel to its actual sampling radius so the outer edge falls to zero.
   local removed, placed, slope, span = 0, 0
   -- Restrict long diagonal sweeps to the strip around the contact path.
   if abs(dy) > reach then
@@ -226,7 +280,9 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
               local profile = smooth((0.4 - d) / 1.16)
               -- The first pass compacts loose grains. Later passes settle
               -- packed snow a little further, but cannot cut below the road.
-              local settle = max(0, -old) * 0.19
+              local packed=t.packed and t.packed[p]
+              local density=packed and abs(t.z[p]-z)<.58 and packed*max(0,1-clock+t.at[p]) or 0
+              local settle = max(0, -old) * 0.19 / (1+1.6*density)
               nextHeight = min(old, -min(0.96, imprint + settle) * profile)
             elseif old >= 0 and (inv == 0 or along >= -1e-7) then
               -- The leading half of the tyre pushes up a rounded wave.
@@ -240,7 +296,8 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
               -- ceiling in metres from the cut per metre of travel and
               -- both shoulders. The exact budget is applied after sampling.
               local thick=thickA+(thickB-thickA)*s
-              local cap=min(crownCap>0 and crownCap or .34,max(.12,lift*thick))
+              local cap=min(.34,max(.12,lift*thick))
+              if inv>0 and width<.45 then cap=min(cap,.12+.03*spin) end
               local peak=min(height*imprint,cap/max(.001,thick))
               nextHeight=max(old,peak*profile*(2-profile))
             end
@@ -261,9 +318,9 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
   end
   return removed * STEP * STEP, placed * STEP * STEP
 end
-function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,light,thickA,thickB,size,lateral)
+function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,light,thickA,thickB,collect)
   M.beginTransfer(thickA)
-  local removed,placed=sweep(ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan,thickA,thickB,light,size,lateral)
+  local removed,placed=sweep(ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan,thickA,thickB,light)
   -- A turn on a pre-cut track can expose fresh shoulders with little
   -- powder left to move. Limit every deposit, including tile-edge copies,
   -- to the material actually lifted by this pass.
@@ -279,8 +336,7 @@ function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,light,thickA,th
     end
     placed=removed
   end
-  M.settle(removed,placed)
-  return removed,placed
+  return removed,placed,M.settle(removed,placed,collect)
 end
 function M.push(ax,ay,az,bx,by,bz,cutA,cutB,dirty,transport,maxSpan,thickA,thickB)
   local removed=sweep(ax,ay,az,bx,by,bz,0.38,0,0,dirty,cutA,cutB,transport,maxSpan,thickA,thickB)

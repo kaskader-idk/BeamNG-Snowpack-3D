@@ -25,6 +25,16 @@ Die Erweiterung speichert die eigenen Optionen in `settings/snowpack3D.json` im 
 
 ## Was simuliert wird
 
+### Schneebewegung und Ablagerungen (#20)
+
+Im Nahbereich rechnet die Erweiterung mit 8 cm breiten Schneesäulen. Über einer verdichteten Basis liegt eine bewegliche Schicht. Wo ein Reifen, ein Pflug oder ein Objekt Schnee verdrängt, kann lockeres Material von steilen Kanten in die Spur zurückrutschen. Benachbarte Säulen tauschen dabei dasselbe Volumen aus, auch bei unterschiedlicher Ausgangshöhe. Der Rechner verarbeitet bis zu 36 Bereiche mit jeweils 5 × 5 Säulen pro Simulationsschritt bei 30 Hz. Bei hoher Last setzen sich einzelne Wälle deshalb später.
+
+Ein Teil der verdrängten Menge bleibt am Spielerfahrzeug hängen. Bei Schneefall können sich auch im Stand Ablagerungen bilden. Statische Hindernisse schirmen die geprüften Karosserieflächen ab. Abgelöster Schnee folgt einer geschätzten Flugbahn und kann in der geladenen Schneedecke landen. Geschmolzener Schnee oder Schnee außerhalb des aktiven Felds geht verloren. Die Simulation bildet keine frei schwebenden Überhänge oder einzelnen Schneekörner ab.
+
+Zum Prüfen eignen sich der Tunneleingang am Alder Drag Strip auf West Coast USA und eine diagonale Fahrt mit 80 cm Schnee auf Grid, Small, Pure. Mit `dump(snowpackLayer.status())` zeigt die GE-Konsole die wartenden Bereiche (`flowBlocks`), den kumulierten Volumenaustausch (`flowVolume`) und die Mengen am Auto und in der Luft (`attached`, `airborne`) in Kubikmetern. Mehrfach verschobener Schnee zählt bei `flowVolume` mehrfach.
+
+### Kontakte und Darstellung
+
 - Reifenkontakt, Radlast, Reifenbreite und Schlupf beeinflussen Rillen und Widerstand. Ein entlastetes Rad hinterlässt eine flachere Spur. Das Modell verteilt den abgetragenen Schnee auf die Welle vor dem Reifen, die beiden Seitenwälle und die verdichtete Spur. Die Last wird pro Rad und Fahrzeug gespeichert. Auf trocken gemeldeten, aber sichtbar verschneiten Flächen korrigiert die Erweiterung nach Möglichkeit die Reifenhaftung. Bereits geänderte Reibwerte haben Vorrang.
 - Bis zu 40 tiefe JBeam-Punkte bilden Schild, Schweller und Unterboden ab. Das bewegte Schild schiebt einen Teil des Schnees vor sich her und verteilt ihn nach außen. Der Rest verdichtet sich. Die Volumenbilanz ist eine Näherung, vor allem bei wechselnder Schneehöhe.
 - Für dynamische Objekte schätzt die Erweiterung die Auflagefläche und begrenzt die Stützkräfte. Die Karte behält ihre feste Kollisionsfläche. Die Tragwirkung hängt von Masse, Geometrie, Geschwindigkeit und verfügbaren Knoten ab. Statische Kartenobjekte bewegen sich nicht.
@@ -59,7 +69,7 @@ PowerShell 7 im Projektordner verwenden. Der Build benötigt keine Spielinstalla
 ./tools/Test.ps1 -Game 'D:/SteamLibrary/steamapps/common/BeamNG.drive'
 ```
 
-Die Tests verwenden LuaJIT und für den Menütest Node.js. Die Pfade können über `-LuaJit`, alternativ `-LuaLibrary` für eine lokale LuaJIT-DLL, und `-Node` gesetzt werden. Der vollständige Lauf liest die Vektorbibliothek und das serienmäßige MD-Series-Schild aus der lokalen Installation. Er startet das Spiel nicht. Die acht eigenständigen Lua-Tests funktionieren ohne Spieldaten. Alternativ sucht `sh tools/lua5.1-test.sh` nach LuaJIT oder Lua 5.1. Mit gesetztem `BEAMNG_HOME` führt es auch die Tests mit der Vektorbibliothek aus. Die konkrete Seriengeometrie des Pflugs und das Menü prüft der PowerShell-Lauf.
+Die Tests verwenden LuaJIT und für den Menütest Node.js. Die Pfade können über `-LuaJit`, alternativ `-LuaLibrary` für eine lokale LuaJIT-DLL, und `-Node` gesetzt werden. Der vollständige Lauf liest die Vektorbibliothek und das serienmäßige MD-Series-Schild aus der lokalen Installation. Er startet das Spiel nicht. Die zehn eigenständigen Lua-Tests funktionieren ohne Spieldaten. Alternativ sucht `sh tools/lua5.1-test.sh` nach LuaJIT oder Lua 5.1. Mit gesetztem `BEAMNG_HOME` führt es auch die Tests mit der Vektorbibliothek aus. Die konkrete Seriengeometrie des Pflugs und das Menü prüft der PowerShell-Lauf.
 
 ## Entwicklung
 

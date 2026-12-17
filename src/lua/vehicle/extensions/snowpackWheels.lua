@@ -5,6 +5,7 @@ local active, anyGround, untilSample, age = false, false, 0, timeout
 local snow, touching, strength = {}, {}, {}
 local abs, min, max, sqrt = math.abs, math.min, math.max, math.sqrt
 local underside, bodyTimer, bodySent, parked = {}, 0, false, false
+local propNodes
 local remote, mass, footprint, spring, nodeMass, ids = false, 0, 0, nil, {}, {}
 local supports, supportAge = {}, 1
 local covered, gripMode, fallback, slippery = {}, nil, {}, {}
@@ -47,6 +48,38 @@ local function bladePart(node)
   end
 end
 
+-- A rolling prop can put any face down. Keep the usual floor probes and
+-- add the support point in each nonzero direction of a 3x3x3 stencil.
+-- Find these once, so a complex prop still reads at most 40+26 nodes.
+local function propEnvelope(nodes, floorIds)
+  local probes, seen = {}, {}
+  local function take(id)
+    if not seen[id] then
+      probes[#probes+1]={id=id,rank=#probes+1}
+      seen[id]=true
+    end
+  end
+  for _,id in ipairs(floorIds) do take(id) end
+  if #nodes<=40 then
+    for _,node in ipairs(nodes) do take(node.cid) end
+  else
+    for x=-1,1 do for y=-1,1 do for z=-1,1 do
+      if x~=0 or y~=0 or z~=0 then
+        local highest,id=-math.huge
+        for _,node in ipairs(nodes) do
+          local p=node.pos
+          local score=x*p.x+y*p.y+z*p.z
+          if score>highest or (score==highest and node.cid<id) then
+            highest,id=score,node.cid
+          end
+        end
+        take(id)
+      end
+    end end end
+  end
+  return probes
+end
+
 -- Select low, collidable JBeam nodes once in vehicle-local rest coordinates.
 -- Sampling their live world positions then follows pitch, roll and damage.
 local function findUnderside()
@@ -60,6 +93,7 @@ local function findUnderside()
     if w.node2 then skip[w.node2] = true end
     for _, cid in pairs(w.nodes or {}) do skip[cid] = true end
   end
+  local prop = not next(skip) and {} or nil
   for _, node in pairs(nodes) do
     local p, id = node.pos, node.cid
     if finite(id) and obj.getNodeMass then
@@ -76,6 +110,7 @@ local function findUnderside()
         blade[#blade+1] = node
         left, right = math.min(left,p.x),math.max(right,p.x)
       else
+        if prop then prop[#prop+1]=node end
         local col, row = math.floor(p.x / 0.32), math.floor(p.y / 0.68)
         local key = col * 1048576 + row
         xmin,xmax,ymin,ymax = min(xmin,p.x),max(xmax,p.x),min(ymin,p.y),max(ymax,p.y)
@@ -129,41 +164,99 @@ local function findUnderside()
       if #result>=budget or node.z>limit then break end
       take(node)
     end
-    -- Estimate contact area only from the lowest part of a prop. A wide
-    -- overhanging top must not make a pointed rock float like a flat plate.
-    if not next(skip) and #blade==0 and mass>0 then
-      local x1,x2,y1,y2 = math.huge,-math.huge,math.huge,-math.huge
-      for _,n in ipairs(candidates) do
-        if n.z>candidates[1].z+.08 then break end
-        x1,x2,y1,y2=min(x1,n.x),max(x2,n.x),min(y1,n.y),max(y2,n.y)
-      end
-      footprint = min(16,max(.06,x2-x1)*max(.06,y2-y1))
-      spring = max(0,1-mass/(footprint*170))
-    end
+    if prop and #blade==0 then propNodes=propEnvelope(prop,result) end
   end
   for _,cid in ipairs(result) do ids[cid] = cid<0 and -1-cid or cid end
   return result
 end
 
+-- Use the current lowest face for pressure as well as cutting. Approximate
+-- its area by the two triangles on either side of a long diagonal. Unlike
+-- an axis-aligned box, a diagonal rod or edge never becomes a broad plate.
+local function sampleProp()
+  local a,b,dist=nil,nil,0
+  for _,n in ipairs(propNodes) do
+    local p=obj:getNodePosition(n.id)
+    ids[n.id]=nil
+    n.z=math.huge
+    if p and p:squaredLength()<1600 then
+      n.x,n.y,n.z=p.x,p.y,p.z
+      if not a or n.z<a.z then a=n end
+    end
+  end
+  underside={}
+  if not a then supports={} return end
+  for _,n in ipairs(propNodes) do
+    if n.z<=a.z+.08 then
+      local d=(n.x-a.x)^2+(n.y-a.y)^2
+      if d>dist then b,dist=n,d end
+    end
+  end
+  local left,right,columns=0,0,{}
+  for _,n in ipairs(propNodes) do
+    if b and n.z<=a.z+.08 then
+      local area=(b.x-a.x)*(n.y-a.y)-(b.y-a.y)*(n.x-a.x)
+      left,right=min(left,area),max(right,area)
+    end
+    if n.z<=a.z+.52 then
+      -- Only the bottom of a column can carry the weight. Counting the
+      -- lid of a shallow crate too would halve the spring at its base.
+      local key=math.floor(n.x*12+.5)*2048+math.floor(n.y*12+.5)
+      local index=columns[key]
+      if not index then
+        columns[key]=#underside+1
+        underside[#underside+1]=n
+      elseif n.z<underside[index].z then
+        underside[index]=n
+      end
+    end
+  end
+  if mass>0 then
+    footprint=min(16,max(.0036,.06*sqrt(dist),.5*(right-left)))
+    spring=max(0,1-mass/(footprint*170))
+  end
+  -- Keep the original spatial spread on a level floor. When tipped,
+  -- prioritise the points actually bearing the weight.
+  if #underside>40 then
+    table.sort(underside,function(p,q)
+      local lo,other=p.z<=a.z+.08,q.z<=a.z+.08
+      if lo~=other then return lo end
+      return p.rank<q.rank
+    end)
+    for i=#underside,41,-1 do underside[i]=nil end
+  end
+  for _,n in ipairs(underside) do ids[n.id]=n.id end
+  for id in pairs(supports) do if not ids[id] then supports[id]=nil end end
+end
+
 local function sampleBody(dt)
-  if #underside == 0 then return end
+  if not propNodes and #underside == 0 then return end
   local vel = obj:getVelocity()
   local stationary = vel:squaredLength() < 0.01
+  if stationary and propNodes and obj.getNodeVelocityVector then
+    -- A prop turning around its centre has little translational velocity.
+    for i=1,min(2,#propNodes) do
+      local u=obj:getNodeVelocityVector(propNodes[i].id)
+      if u and u:squaredLength()>.01 then stationary=false break end
+    end
+  end
   -- Leave the slow parked cadence immediately when the vehicle moves.
   if parked and not stationary then bodyTimer = 0 end
   parked = stationary
   if bodyTimer > 0 then bodyTimer = bodyTimer - dt end
   if bodyTimer > 1e-8 then return end
+  if propNodes then sampleProp() end
   local rate = spring and spring>0 and 1/20 or stationary and .20
-    or underside[1]<0 and 1/30 or remote and 1/10 or 1/15
+    or not propNodes and underside[1]<0 and 1/30 or remote and 1/10 or 1/15
   bodyTimer = math.max(0,bodyTimer + rate)
   local origin, parts = obj:getPosition(), {}
-  for _, cid in ipairs(underside) do
-    local p = obj:getNodePosition(cid<0 and -1-cid or cid)
-    if p and p:squaredLength() < 1600 then
-      p = p + origin
-      if finite(p.x) and finite(p.y) and finite(p.z) then
-        parts[#parts+1] = string.format("%d,%.4f,%.4f,%.4f",cid,p.x,p.y,p.z)
+  for _, point in ipairs(underside) do
+    local cid = propNodes and point.id or point
+    local p = propNodes and point or obj:getNodePosition(cid<0 and -1-cid or cid)
+    if p and (propNodes or p:squaredLength() < 1600) then
+      local x,y,z=p.x+origin.x,p.y+origin.y,p.z+origin.z
+      if finite(x) and finite(y) and finite(z) then
+        parts[#parts+1] = string.format("%d,%.4f,%.4f,%.4f",cid,x,y,z)
       end
     end
   end
@@ -250,7 +343,7 @@ function M.setActive(enabled,acceptAllGround,nonPlayer)
   reset()
   active, anyGround, remote = enabled, acceptAllGround, nonPlayer
   interval = remote and 1/15 or 1/30
-  mass,footprint,spring,nodeMass,ids = 0,0,nil,{},{}
+  mass,footprint,spring,nodeMass,ids,propNodes = 0,0,nil,{},{},nil
   underside = active and findUnderside() or {}
   snow,slippery = {},{}
   if active and particles and particles.getMaterialsParticlesTable then
@@ -293,7 +386,7 @@ end
 local function supportForces(dt)
   local fresh=supportAge<timeout
   supportAge=supportAge+dt
-  if not fresh or not next(supports) then return end
+  if not fresh or not next(supports) or #underside==0 then return end
   -- Cover slow graphics ticks for broad, light props. Keep the original
   -- short impulse for chassis nodes and never extrapolate across a stall.
   local floating=spring and spring>0
@@ -310,7 +403,9 @@ local function supportForces(dt)
       local speed=sqrt(u.x*u.x+u.y*u.y)
       local scale=min(1,dz*6)
       local fx,fy=0,0
-      if speed>.1 and u.x*vel.x+u.y*vel.y>0 then
+      -- A freely spinning prop can dissipate energy at its sliding
+      -- corners even when its centre of mass is at rest.
+      if speed>.1 and (propNodes or u.x*vel.x+u.y*vel.y>0) then
         local k=-min(4.5,120*nodeMass[id]/reference)*scale*min(1,(speed-.1)/2)/speed
         fx,fy=u.x*k,u.y*k
       end

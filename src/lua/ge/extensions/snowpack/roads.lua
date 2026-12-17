@@ -74,14 +74,19 @@ function M.profile(x,y,z,step)
   if not dist then return 1,0 end
   local edge=dist-radius
   local noise=math.sin(.76*x+.51*y)*.06+math.sin(1.96*y-.39*x)*.04
-  local verge=smooth((edge+.72+noise)/.88)
+  -- Keep the shoulder wide enough to resolve it even on the 80 cm
+  -- background lattice. Both surface queries and contacts use this curve.
+  local verge=smooth((edge+1.04+noise)/1.44)
   local lane=radius*2/lanes
   local lateral=abs((dist+radius)%lane-lane*.5)
   local rut=1-smooth((abs(lateral-min(.8,lane*.23))-.095)/.32)
   -- Subpixel lanes merge into the average compacted road at lower LOD.
   if step and step>.32 then rut=.26+(rut-.26)*(.32/step)^2 end
   local dust=(.155-.113*rut)*(1+noise)
-  local bank=(1-smooth(abs(edge-.15+noise)/1.32))*(.44+noise)
-  return dust+(1-dust)*verge+bank, (.25+.62*rut)*(1-verge)+.78*verge*(1-smooth((edge-.21)/1.1))
+  local bank=(1-smooth(abs(edge-.17+noise)/1.52))*(.41+noise)
+  -- Linear distance through the outer metre gives the material cut an
+  -- exact sub-cell position on a straight road, independent of heading.
+  local grime=min(1,max(0,(1.8-edge)*.45))
+  return dust+(1-dust)*verge+bank, (.46+.41*rut)*(1-verge)+grime*verge
 end
 return M

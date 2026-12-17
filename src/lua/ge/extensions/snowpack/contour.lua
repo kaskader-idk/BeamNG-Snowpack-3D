@@ -39,13 +39,40 @@ local function endpoint(a,b,step,upper)
   end
   local x,y=a.x+dx*reach,a.y+dy*reach
   local u,v=powder.uv(x,y)
-  -- Taper free edges; snow at the foot of a wall keeps its depth.
-  return {x=x,y=y,h=z,u=u,v=v,k=a.k,edge=true,wall=wall,lip=not wall and (upper or not b.h or b.h<h)}
+  -- The low ray can continue all the way underneath an elevated
+  -- surface. A tunnel entrance is open, unlike a building facade.
+  local portal=false
+  if not wall and not upper and reach>.96 and b.h and b.h-z>1.75 then
+    from:set(b.x,b.y,z+.27)
+    local d=castRayStatic(from,dir,.54)
+    portal=d and d>=0 and d<.54
+  end
+  return {x=x,y=y,h=z,u=u,v=v,k=a.k,edge=true,wall=wall,portal=portal,
+    lip=not wall and (upper or not b.h or b.h<h)}
 end
 
-function M.sample(base,cells,n,step,x0,y0,upper)
+function M.sample(base,cells,n,step,x0,y0,upper,depths)
   if step>.81 then return end
   local points,cuts,patches={},{},{}
+  local limits
+  local function taper(a,b,edge)
+    -- Only touch a shared edge along its own axis. Both tiles have
+    -- those samples, but only one knows what lies across the edge.
+    local inc=a.k-b.k
+    local pos=abs(inc)==1 and (a.k-1)%(n+1) or math.floor((a.k-1)/(n+1))
+    local distance=abs(a.x-edge.x)+abs(a.y-edge.y)
+    for r=0,2 do
+      local k=a.k+r*inc
+      if pos<=0 or pos>=n or not base[k] or abs(base[k]-a.h)>(r+1)*step*.55 then break end
+      limits=limits or {}
+      -- A short exposed shelf cannot support the same snow column
+      -- as a wide ledge. Limit the slope back from the measured edge.
+      local cap=.045+.80*(distance+r*step)
+      if edge.portal then cap=min((.47+.80*r)*step,depths[k]*(r==0 and .48 or r==1 and .80 or 1)) end
+      limits[k]=min(limits[k] or depths[k],cap)
+      pos=pos+(inc>0 and 1 or -1)
+    end
+  end
   local function at(k)
     if not points[k] then
       local x=x0+(k-1)%(n+1)*step
@@ -57,7 +84,10 @@ function M.sample(base,cells,n,step,x0,y0,upper)
   end
   local function cut(a,b)
     local key=a.k*4096+b.k
-    if not cuts[key] then cuts[key]=endpoint(a,b,step,upper) end
+    if not cuts[key] then
+      cuts[key]=endpoint(a,b,step,upper)
+      if depths and (cuts[key].portal or cuts[key].lip) then taper(a,b,cuts[key]) end
+    end
     return cuts[key]
   end
   local function linked(a,b)
@@ -111,6 +141,7 @@ function M.sample(base,cells,n,step,x0,y0,upper)
       end
     end
   end
+  if limits then for k,v in pairs(limits) do depths[k]=v end end
   if #patches>0 then return patches end
 end
 
@@ -174,7 +205,7 @@ function M.part(pool,patches,n,heights,factor,history,tracks,upper)
           if history then thickness=thickness*(1+field.displacement(p.x,p.y,p.h)) end
           if p.lip then thickness=min(.045,thickness*.25) end
         end
-        local z=p.h+(thickness>.003 and max(.005,thickness) or -.015)
+        local z=p.h+(not p.portal and thickness>.003 and max(.005,thickness) or -.015)
         if detail then
           local k=1+((p.k-1)%(n+1)+math.floor((p.k-1)/(n+1))*(detail+1))*(detail/n)
           local nor=pool.part.normals[k]
@@ -185,15 +216,17 @@ function M.part(pool,patches,n,heights,factor,history,tracks,upper)
       if show then
         for j=first+1,nv-2 do index(first) index(j) index(j+1) end
         local a,b=poly[#poly],poly[1]
-        local dx,dy=b.x-a.x,b.y-a.y
-        local f=.92/math.sqrt(dx*dx+dy*dy)
-        local k=nv
-        point(a,verts[k].z,-dy*f,dx*f,.392)
-        point(a,a.h-.065,-dy*f,dx*f,.392)
-        point(b,verts[first+1].z,-dy*f,dx*f,.392)
-        point(b,b.h-.065,-dy*f,dx*f,.392)
-        index(k) index(k+1) index(k+3)
-        index(k) index(k+3) index(k+2)
+        if not (a.portal and b.portal) then
+          local dx,dy=b.x-a.x,b.y-a.y
+          local f=.92/math.sqrt(dx*dx+dy*dy)
+          local k=nv
+          point(a,verts[k].z,-dy*f,dx*f,.392)
+          point(a,a.h-.065,-dy*f,dx*f,.392)
+          point(b,verts[first+1].z,-dy*f,dx*f,.392)
+          point(b,b.h-.065,-dy*f,dx*f,.392)
+          index(k) index(k+1) index(k+3)
+          index(k) index(k+3) index(k+2)
+        end
       else nv=first end
     end
   end
@@ -203,6 +236,9 @@ function M.part(pool,patches,n,heights,factor,history,tracks,upper)
 end
 function M.finish(pool,t,n,depth,history,tracks)
   local parts=pool.lod[1]
+  -- Under a wide tunnel the only drawable geometry can be the top
+  -- deck. BeamNG must not receive an empty ground part before it.
+  if parts[1] and #parts[1].faces==0 then table.remove(parts,1) end
   if t.contour then
     parts[#parts+1]=M.part(pool,t.contour,n,t.scale or t.powder,depth/t.sampleDepth,history,tracks)
   end
