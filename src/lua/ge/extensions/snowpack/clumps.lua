@@ -608,6 +608,10 @@ end
 
 local function tick(v,dt)
   if hidden>0 then hidden=hidden-1 end
+  -- The shove does not wait for a tyre contact: it is fed by the underside
+  -- sweep and must be able to move even when no station exists yet.
+  local pos, velocity = vec3(v:getPosition()), vec3(v:getVelocity())
+  shoveStep(pos,velocity,min(.25,max(0,dt)))
   if not next(stations) then return end
   if not cfg then cfg=require('snowWeather/settings') end
   local c=cfg.values
@@ -617,13 +621,10 @@ local function tick(v,dt)
     return
   end
   dt = min(.25,max(0,dt))
-  local velocity=vec3(v:getVelocity())
   local speed = min(90,velocity:length())
-  local pos = vec3(v:getPosition())
   local camera=core_camera and core_camera.getPosition or getCameraPosition
   local near = hidden==0 and (not camera or (vec3(camera())-pos):squaredLength()<55^2)
   local orient,vd,canBuild = nil,nil,true
-  shoveStep(pos,velocity,dt)
   local top,plunge=-math.huge,waveAge<.16 and waveGain or 0
   waveAge=waveAge+dt
   local storm=c.snowfall and min(1,max(0,c.intensity or 0)) or 0
