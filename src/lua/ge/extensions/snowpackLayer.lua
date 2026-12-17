@@ -27,6 +27,9 @@ end
 local vid, signature, centre, depth, roadStage
 local viewRange=190
 local prev, dirty, reports, presses, lastDrag = {}, {}, 0, 0, 0
+-- Load per wheel from the last packet. A wheel that is light because the
+-- spring carries the car must not dig deeper than the snow it rests in.
+local wheelLoad = {}
 local simClock, lastReport = 0, 0
 local function finite(n) return type(n)=='number' and n > -1e7 and n < 1e7 end
 
@@ -45,6 +48,7 @@ local function release()
   clumps.reset()
   local id = vid
   vid, prev, centre, lastDrag = nil, {}, nil, 0
+  wheelLoad = {}
   if id and be then
     local v = be:getObjectByID(id)
     if v then v:queueLuaCommand(stopWheels) end
@@ -150,7 +154,7 @@ local function contacts(id, packet, origin)
   if not active or not vid or (id~=vid and not other) or type(packet) ~= 'table' or #packet%7 ~= 0 or #packet > 448 then return end
   local v = be:getObjectByID(id)
   if not v then return end
-  local now, forces, metres, peak = {}, {}, {}, 0
+  local now, forces, metres, peak, loadSum, loadMax, loads = {}, {}, {}, 0, 0, 0, {}
   local history=other and other.prev or prev
   align(v,packet,origin,7)
   local elapsed=simClock-(other and other.last or lastReport)
@@ -172,7 +176,11 @@ local function contacts(id, packet, origin)
         local fresh = field.looseness(x,y,h)
         local localDepth = depth*powder.factor(x,y)
         local cover=localDepth*mask
-        if not other then clumps.contact(wheel,x,y,h,width,slip,cover,fresh) end
+        if not other then
+          clumps.contact(wheel,x,y,h,width,slip,cover,fresh)
+          loadSum,loadMax=loadSum+load,math.max(loadMax,load)
+          loads[wheel]=load
+        end
         metres[#metres+1]=string.format('[%d]=%.4f',wheel,cover)
         local strength = min(1,cover/0.15) * drag * (0.08 + 0.92*fresh)
         if strength>0 then
@@ -182,7 +190,10 @@ local function contacts(id, packet, origin)
         if not old or distance > 0.025^2 or (slip>1.3 and simClock-old.time>0.08)
             or simClock-old.time > min(1,lifetime*0.02) then
           local a = old or {x=x, y=y, z=h}
-          field.press(a.x,a.y,a.z,x,y,h,width,load,slip,dirty,span)
+          local average=loadMax
+          if average<=0 then average=load end
+          local float=(wheelLoad[wheel] or 0)>0 and load<.55*wheelLoad[wheel]
+          field.press(a.x,a.y,a.z,x,y,h,width,load,slip,dirty,span,float)
           presses = presses+1
           now[wheel] = {x=x, y=y, z=h, time=simClock}
         else
@@ -191,7 +202,12 @@ local function contacts(id, packet, origin)
       end
     end
   end
-  if other then other.prev=now else prev, lastDrag = now, peak end
+  if other then
+    other.prev=now
+  else
+    prev, lastDrag = now, peak
+    for wheel,load in pairs(loads) do wheelLoad[wheel]=load end
+  end
   v:queueLuaCommand('if snowpackWheels then snowpackWheels.resistance({'..table.concat(forces,',')..
     '},{'..table.concat(metres,',')..'},"'..grip..'") end')
 end
@@ -258,7 +274,7 @@ local function tick(dt, sim)
     -- Teleported or changed decks. Reprobe the ground, retain tyre history.
     mesh.start(depth,roadStage,viewRange)
     traffic.reset()
-    prev = {}
+    prev, wheelLoad = {}, {}
     body.reset()
     clumps.reset()
   end
@@ -359,6 +375,7 @@ function M.onVehicleDestroyed(id)
   if vid==id then
     traffic.reset()
     vid, prev, centre, lastDrag = nil, {}, nil, 0
+  wheelLoad = {}
     body.reset()
     clumps.reset()
   end
