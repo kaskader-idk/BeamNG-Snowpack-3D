@@ -1,4 +1,13 @@
+-- Lua 5.1 kennt kein ffi, das BeamNG-mathlib braucht aber vec3/quat.
+-- Ohne ffi nimmt es seinen reinen Lua-Weg. Lua merkt sich einen
+-- Fehlversuch, deshalb liefert require('ffi') nur waehrend des Ladens nil.
+local plainRequire=require
+require=function(name)
+  if name=='ffi' then return nil end
+  return plainRequire(name)
+end
 dofile(assert(os.getenv("BEAMNG_HOME"),"Set BEAMNG_HOME").."/lua/common/mathlib.lua")
+require=plainRequire
 package.path="src/lua/ge/extensions/?.lua;"..package.path
 local f=require("snowpack/field")
 local toggle={modEnabled=true,enabled=true,snowLevel=1,trackSeconds=60}
