@@ -175,7 +175,93 @@ tick(1)
 assert(visible()==40)
 cfg.bodySnow=true
 m.reset()
+-- Infer deposition from the actual mesh transforms. Start with a dry
+-- stationary car under light snowfall, then switch off the source.
+local pose=quat(0,0,0,1)
+v.getDirectionVector=function() return pose*vec3(0,-1,0) end
+v.getDirectionVectorUp=function() return pose*vec3(0,0,1) end
+v.getNodePosition=function(_,id) return pose*vd.nodes[id].pos end
+vd.nodes[41].pos.z=.65
+local glass=table.remove(vd.triangles)
+local function prime()
+  m.reset()
+  pose=quat(0,0,0,1)
+  speed=0
+  cfg.tyreSnow,cfg.snowfall,cfg.bodyMelt=false,true,false
+  cfg.intensity,cfg.bodyBuildSpeed=1,4
+  tick(60,.1)
+  cfg.snowfall=false
+  tick(3,.1,true)
+end
+local function coat(id)
+  local base=vd.nodes[id].pos
+  for _,o in pairs(meshes) do
+    if not o.hidden then
+      local offset=pose:inversed()*(o.pos-origin)-base
+      if offset:squaredLength()<.2^2 then
+        if id==43 then return .78-offset.y/.072 end
+        return .78+(offset.z-.1*offset.y)/.043,-offset.y
+      end
+    end
+  end
+  return 0,0
+end
+local function pitch(x)
+  pose=quatFromAxisAngle(vec3(1,0,0),x)
+  if (pose*vec3(0,1,0)).z*x<0 then pose=pose:inversed() end
+end
+prime()
+local initial=coat(40)
+assert(math.abs(initial-.432)<1e-4 and math.abs(coat(43)-initial)<1e-4)
+pitch(-.31)
+tick(60,1/30,true)
+assert(math.abs(coat(43)-initial)<1e-4,'transferred uphill')
+local first
+for _,fps in ipairs({8,15,30,60}) do
+  prime()
+  local n=builds
+  pitch(.31)
+  tick(2*fps,1/fps,true)
+  local hood,shift=coat(40)
+  local nose=coat(43)
+  assert(hood<initial-.10 and shift>.025 and nose>initial+.10,'no downhill transfer')
+  assert(builds==n and (not first or math.abs(nose-first)<.008),'frame-dependent arrival')
+  first=first or nose
+  local loss=(initial-hood)*.043*.6*math.sqrt(.9^2+.09^2)
+  local caught=(nose-initial)*.072*.7*.38
+  assert(caught<=loss+1e-6 and caught>loss*.88,'created or lost snow between panels')
+  tick(1,0,true)
+  assert(math.abs(coat(43)-nose)<1e-5,'transfer continued in pause')
+end
+prime()
+speed=10
+tick(18,.05,true)
+for i=1,20 do speed=10-i*.5 tick(1,.05,true) end
+tick(10,.05,true)
+assert(coat(43)>initial+.08,'braking did not move snow forward')
+prime()
+cfg.bodyMelt,cfg.bodyMeltSpeed=true,3
+tick(80,.05,true)
+assert(coat(43)>initial,'wet snow stuck on sloped bonnet')
+prime()
+vd.nodes[42].pos.z=1.6
+pitch(.31)
+tick(30,.05,true)
+assert(coat(40)==0 and math.abs(coat(43)-initial)<1e-4,'hinged panel fed bumper')
+vd.nodes[42].pos.z=.74
+vd.nodes[43].pos.y,vd.nodes[44].pos.y,vd.nodes[45].pos.y=-2.85,-2.85,-2.85
+prime()
+pitch(.31)
+tick(30,.05,true)
+assert(math.abs(coat(43)-initial)<1e-4,'crossed a gap between disconnected panels')
+vd.triangles[3]=glass
+vd.nodes[43].pos.y,vd.nodes[44].pos.y,vd.nodes[45].pos.y=-1.81,-1.81,-1.81
+prime()
+assert(coat(40)>initial+.01,'windscreen did not drain to hood')
+m.reset()
+speed=10
+cfg.tyreSnow=true
 v.getNodePosition=function() error("stale mock node") end
 for i=1,20 do m.contact(0,1,0,0,.2,1,.25,1) m.update(v,.1) end
 assert(#errors==1 and not next(scene))
-return string.format('OK, 4 wheels, 3 body anchors, 1176 vertices + 3 body panels, spray packets %d; hood deformation, 0 rebuilds, %.4fms per wheel/skirt update in mock',shots,elapsed)
+return string.format('OK, 4 wheels, 3 body anchors, 1176 vertices + 3 body panels, spray packets %d; hood deformation, braking, melt, glass to hood and hood to bumper at 8-60 FPS (bumper %.3f to %.3f), 0 rebuilds, %.4fms per wheel/skirt update in mock',shots,initial,first,elapsed)

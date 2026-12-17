@@ -97,7 +97,7 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor)
     if not back or p.along<back.along then back=p end
   end
   table.sort(parts,bySide)
-  field.beginTransfer(depth)
+  field.beginTransfer(depth,blade)
   local total, pushes, dx, dy = 0,0,0,0
   for i,p in ipairs(parts) do
     local a,b = p.a,p.b
@@ -181,14 +181,15 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor)
   local ahead = forward>=0 and 1 or -1
   local tip = ahead>0 and front or back
   local radius = blade and min(1.25,.48+depth*.7) or min(.94,.28+depth*.56)
-  local cap = blade and min(.46,depth*1.35) or min(.32,depth*1.1)
-  local offset = .25+radius
+  local cap = blade and min(.38,depth*1.35) or min(.31,depth*1.1)
+  local shoulder = blade and max(0,min(.22,(depth-.35)*.3)) or 0
+  local offset = (blade and .25 or .23)+radius+shoulder
   if n==1 then radius,offset,cap=.15,.32,min(.18,.37*depth) end
   local placed,wave=0,0
   local width=hi.side-lo.side
   if width>.2 and width<=(blade and 5 or 2.85) and slide<.95 then
     local r=min(.62,.27+.33*depth)
-    local dist=ahead*(.17+.77*r)
+    local dist=ahead*(.17+.77*r+shoulder)
     local volume=carried*(1-slide)*(blade and .37 or .28)
     local function roll(a,b,share)
       local u,v=tip.along+dist,tip.along+dist

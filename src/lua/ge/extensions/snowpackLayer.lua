@@ -278,6 +278,7 @@ end
 function M.status()
   local count, builds, farCount, queued, trailCount, tris, core = mesh.stats()
   return {active=active, traffic=traffic.count(), trafficReports=trafficReports, coreReady=core, triangles=tris, meshes=count, builds=builds, reports=reports, presses=presses,
+    canopy=require('snowpack/trees').status(),panels=clumps.status and clumps.status(),
     range=viewRange, clumps=clumps.count(), bodyPresses=body.count(), distant=farCount or 0, queued=queued or 0, trails=trailCount or 0,
     lastDrag=lastDrag, tiles=field.count(), depthCm=active and depth*100 or 0, failed=failed}
 end

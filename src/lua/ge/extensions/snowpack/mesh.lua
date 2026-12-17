@@ -5,6 +5,7 @@ local field = require('snowpack/field')
 local surface = require('snowpack/surface')
 local roads = require('snowpack/roads')
 local edges = require('snowpack/edges')
+local contour = require('snowpack/contour')
 local distant = require('snowpack/distant')
 local farLive,viewRange=0,190
 local stage,drop
@@ -85,6 +86,7 @@ local function hide(value)
   distant.mask(mask,value)
 end
 function M.beforeCollision()
+  if surface.hideCanopy then surface.hideCanopy() end
   if live+farLive > 0 or next(pending) then
     hide(true)
     hiddenFrames = 2
@@ -182,9 +184,14 @@ local function sample(t, px, py, pz)
       powder[index] = mask * depth
     end
   end
-  misses = surface.repair(base,powder,cells,coarse,step,t.x,t.y,depth,dirt)
+  local broken
+  misses,broken = surface.repair(base,powder,cells,coarse,step,t.x,t.y,depth,dirt)
   surface.scatter(base,powder,coarse,step,t.x,t.y,depth)
-  t.shiftX,t.shiftY=edges.round(base,powder,cells,coarse,step,t.x,t.y)
+  if broken then surface.soften(base,powder,coarse,step) end
+  t.contour=broken and contour.sample(base,cells,coarse,step,t.x,t.y)
+  t.eaves=contour.roof(roof,coarse,step,t.x,t.y,edges.prune)
+  t.shiftX,t.shiftY=nil,nil
+  if broken and not t.contour then t.shiftX,t.shiftY=edges.round(base,powder,cells,coarse,step,t.x,t.y) end
   t.dirt,t.roof,t.sampleDepth=road and dirt or nil,roof,depth
   t.base, t.powder, t.cells = base, powder, cells
   local U,V=t.U or {},t.V or {}
@@ -317,7 +324,9 @@ local function stitch(pool,n)
 end
 
 local function geometry(t, history, low)
-  local n = history and (low and fine/2 or fine) or coarse
+  -- The 20-cell grid straddles the 8-cell static grid. Keep whole
+  -- subdivisions where a partial cell must meet a cut exactly.
+  local n = history and (low and not (t.contour or t.eaves) and fine/2 or fine) or coarse
   local pool = scratch(n)
   local part, corners, visible, good, base = pool.part, pool.corner, pool.visible, pool.valid, pool.base
   part.material = material
@@ -352,7 +361,8 @@ local function geometry(t, history, low)
   end
   for i = #faces, nf+1, -1 do faces[i] = nil end
   if nf > 0 then
-    return edges.finish(pool,n,step,t.dirt and pool.stain,t.roof and pool.upper,depth)
+    edges.finish(pool,n,step,t.dirt and pool.stain,t.roof and pool.upper,depth)
+    return contour.finish(pool,t,coarse,depth,history)
   end
 end
 
@@ -529,7 +539,7 @@ local function move(px,py,pz)
         stage(t,data)
         -- The far grid cannot resolve the preploughed lanes. Cut it
         -- away under the whole road tile, not only after the first tyre.
-        if (h or t.dirt) and data then
+        if (h or t.dirt or t.contour) and data then
           distant.track(tx,ty,true)
           t.cut,t.dirty=true,h~=nil
         end
@@ -557,7 +567,7 @@ local function refresh(t,px,py,pz)
   local data=geometry(t,history,low)
   if data or not t.retry then
     stage(t,data)
-    local cut=data and (history or t.dirt) and true or false
+    local cut=data and (history or t.dirt or t.contour) and true or false
     if cut~=t.cut and (cut or t.cut) then distant.track(t.tx,t.ty,cut) end
     t.cut=cut
     t.refine=low and t.near and history and frame+6 or nil
@@ -574,7 +584,7 @@ function M.update(px,py,pz,dirty,dt,sim)
     hide(false)
   end
   frame=frame+1
-  surface.updateCanopy(depth,dt)
+  surface.updateCanopy(depth,dt,sim)
   local movement=priorX and (px-priorX)^2+(py-priorY)^2 or 0
   local fast=movement>.45^2
   still=movement<.006^2 and min(5,still+1) or 0

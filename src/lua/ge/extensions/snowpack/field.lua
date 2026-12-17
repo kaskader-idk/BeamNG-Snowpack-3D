@@ -15,11 +15,11 @@ end
 M.smooth = smooth
 
 local tiles, count, clock, serial = {}, 0, 0, 0
-local transfer, nominal
+local transfer, nominal, blade
 local refs, ids, deltas = {}, {}, {}
 function M.reset()
   tiles, count, clock, serial = {}, 0, 0, 0
-  transfer,nominal,refs,ids,deltas=nil,nil,{},{},{}
+  transfer,nominal,blade,refs,ids,deltas=nil,nil,nil,{},{},{}
 end
 function M.advance(dt, seconds)
   clock = clock + max(0, dt) / max(10, seconds)
@@ -82,8 +82,8 @@ M.read = read
 -- Heights alone cannot describe compaction. Track the extra loose-snow
 -- equivalent per cell, under the same cache and expiry policy as the rut.
 -- Reuse one transaction buffer for a complete blade or chassis sweep.
-function M.beginTransfer(depth)
-  transfer,nominal=0,depth
+function M.beginTransfer(depth,plough)
+  transfer,nominal,blade=0,depth,plough
 end
 local function write(t,p,z,value,change)
   local packed=t.packed
@@ -112,7 +112,7 @@ function M.settle(removed,placed)
     end
     refs[i]=nil
   end
-  transfer,nominal=nil,nil
+  transfer,nominal,blade=nil,nil,nil
 end
 
 -- Resistance samples the *previous* shape, so the axle behind a front tyre
@@ -154,7 +154,8 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
   local pressure = clamp(load / (width * 24000))
   local imprint = 0.43 + 0.41 * sqrt(pressure) + 0.14 * spin
   local r = width * 0.5 / STEP + spin * 0.44
-  local shoulder = transport and min(2,0.5+thickB*1.5) or cutA and 2.45 or 1.65 + 0.8 * spin
+  local shoulder = transport and (.6+(blade and 7 or 3.4)*min(1.2,max(thickA,thickB))) or cutA and 2.45 or 1.65 + 0.8 * spin
+  local crown = transport and min(1.35,(blade and .38 or .31)/max(.01,nominal or thickB))
   local reach = r + shoulder
   local removed, slope, span = 0
   -- Restrict long diagonal sweeps to the strip around the contact path.
@@ -194,7 +195,10 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
                 -- the very same path cannot dig the bevel deeper each tick.
                 local edge = transport and shoulder or .4
                 local weight = smooth((edge - d) / (edge + .76))
-                nextHeight = min(old,max(0,old)*(1-weight) - cut*weight)
+                -- Clip to a fixed envelope. Multiplying an existing ridge
+                -- by this weight on every overlapping pass makes it collapse
+                -- into a sharp edge at the end of the blade's footprint.
+                nextHeight = min(old,(crown or max(0,old))*(1-weight) - cut*weight)
               elseif not transport and d >= 0.4 and cut > 0 and old >= 0 and inv > 0
                   and along >= -1e-7 and along <= len2 + 1e-7 then
                 local a = (d - 0.4) / (shoulder - 0.4)
@@ -247,11 +251,15 @@ function M.bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
   if len < .01 or len > 16 or abs(dz)>1.8 or volume < .00001 then return 0 end
   thickA, thickB = thickA or 1, thickB or thickA or 1
   local placed, n = 0, 0
-  local gain = volume / (len * radius * (16/15))
+  local gain = min(cap,volume / (len * radius * (16/15)))
   local ux, uy = dx / len, dy / len
-  local reach = radius + STEP
-  local x0, x1 = ceil((min(ax,bx)-reach)/STEP), floor((max(ax,bx)+reach)/STEP)
-  local y0, y1 = ceil((min(ay,by)-reach)/STEP), floor((max(ay,by)+reach)/STEP)
+  local feather = min(.45,radius*.65)
+  -- Project the footprint onto each axis. A slow blade often advances
+  -- only a few centimetres between packets, much less than its width.
+  local reachX = radius*abs(uy) + feather*abs(ux)
+  local reachY = radius*abs(ux) + feather*abs(uy)
+  local x0, x1 = ceil((min(ax,bx)-reachX)/STEP), floor((max(ax,bx)+reachX)/STEP)
+  local y0, y1 = ceil((min(ay,by)-reachY)/STEP), floor((max(ay,by)+reachY)/STEP)
   for ty = ceil(y0/N)-1, floor(y1/N) do
     for tx = ceil(x0/N)-1, floor(x1/N) do
       local k, t = key(tx,ty), nil
@@ -269,13 +277,18 @@ function M.bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
           local x = i*STEP-ax
           local side = (x*uy-y*ux)/radius
           if abs(side)<1 then
-            -- Fractional coverage avoids double deposition at packet joins
-            -- and supports movement much shorter than a lattice cell.
+            -- Integrate the same smooth kernel over the length of every
+            -- segment. Its cumulative weights telescope at packet joins
+            -- and round both ends, even when a step is shorter than a cell.
             local s = x*ux+y*uy
-            local overlap = min(len,s+STEP*.5)-max(0,s-STEP*.5)
-            -- A rolling front needs rounded tips. Adjacent segments of a
-            -- V blade share the same height limit at their intersection.
-            if taper=='round' then overlap=STEP*smooth(1+min(s,len-s)/(.5*radius)) end
+            local overlap
+            if not taper then
+              overlap=smooth(.5+s/(2*feather))-smooth(.5+(s-len)/(2*feather))
+            elseif taper=='round' then
+              overlap=smooth(1+min(s,len-s)/feather)
+            else
+              overlap=smooth(min(s,len-s)/max(STEP,min(.4*len,taper)))
+            end
             if overlap>0 then
               local f=clamp(s/len)
               local z, p = az+dz*f, (j-oy)*SIDE+i-ox+1
@@ -283,14 +296,16 @@ function M.bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
               local old = read(t,p,z)
               local thick = thickA+(thickB-thickA)*f
               local profile=(1-side*side)^2
-              if taper and taper~='round' then profile = profile*smooth(min(s,len-s)/max(STEP,min(.4*len,taper))) end
               -- The blade can run in a 4 cm rut next to a 1.4 m bank.
               -- Limit the *fraction* as well as the estimated height so
               -- a thin source never raises a spike on its thicker neighbour.
               local ceiling=cap*profile
               if nominal and thick<nominal then ceiling=ceiling*thick/nominal end
-              if thick>.003 and old>=0 and old*thick<ceiling then
-                local add = min(ceiling - old*thick, gain*profile*overlap/STEP)
+              if taper then ceiling=ceiling*overlap end
+              if thick>.003 and old*thick<ceiling then
+                -- Crossed ruts may also receive displaced snow. Skipping
+                -- negative cells would end the bank abruptly at each rut.
+                local add = min(ceiling - old*thick, gain*profile*overlap)
                 if add>0 then
                   if i < ox+N and j < oy+N then placed = placed + add end
                   n=n+1
