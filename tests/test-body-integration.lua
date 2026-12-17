@@ -1,0 +1,22 @@
+local src=assert(io.open("tests/test-field-integration.lua","rb"))
+local code=src:read("*a")
+src:close()
+code=code:gsub("local front=", [[
+nodes[10]=vec3(.8,0,-.93)
+nodes[11]=vec3(-.8,0,-.74)
+v={data={nodes={[10]={cid=10,pos=nodes[10]},[11]={cid=11,pos=nodes[11]}}}}
+local front=]])
+code=code:gsub("assert%(util.safeCall~=", [[
+assert(status.bodyPresses == 25, tostring(status.bodyPresses))
+local low=f.displacement(.8,5.6,0)
+local high=f.displacement(-.8,5.6,0)
+local bank=f.displacement(1.12,5.6,0)
+assert(low < -.4 and high==0 and bank>0)
+ge.receiveBody(124,{1,123,95,.04})
+assert(f.displacement(123,95,0)==0)
+assert(util.safeCall~=]])
+code=code:gsub("ge.onVehicleResetted%(123%)", [[ge.onVehicleResetted(123)
+assert(ge.status().bodyPresses==0)]])
+code=code:gsub("return string.format", [[assert(ge.status().bodyPresses==0)
+return "Body " .. status.bodyPresses .. " sweeps, low " .. low .. ", high " .. high .. ", bank " .. bank .. " | " .. string.format]])
+return assert(loadstring(code))()
