@@ -1,4 +1,4 @@
-dofile(assert(os.getenv("BEAMNG_HOME"),"Set BEAMNG_HOME").."/lua/common/mathlib.lua")
+dofile('tools/test-mathlib.lua')
 local cfg={tyreSnow=true,bodySnow=true}
 package.loaded['snowWeather/settings']={values=cfg}
 local scene,meshes,builds,errors={}, {},0,{}
@@ -25,7 +25,14 @@ function createObject(kind)
   function o:createMesh(t)
     assert(self.hidden and self.collisionType=='None')
     checkGeometry(t[1][1])
-    self.wheel=#t[1][1].verts>100
+    self.vertices=t[1][1].verts
+    self.wheel=#self.vertices==14*21
+    -- A bonnet can contain fourteen patches too. Its local origin is
+    -- a corner of the panel, not the centre of a 35 cm wheel.
+    for k=1,#self.vertices,21 do
+      local v=self.vertices[k]
+      if v.y<=0 or v.y>.17 or v.x^2+v.z^2>.35^2 then self.wheel=false end
+    end
     builds=builds+1
   end
   function o:setField(k,i,v) self[k]=v end
@@ -85,10 +92,20 @@ assert(builds==0 and m.count()==0)
 speed=12
 tick(300)
 assert(builds==7 and m.count()==4 and visible()==43)
-assert(geometry==4*231+3*84)
+local initialGeometry=geometry
+assert(initialGeometry==(4*14+3*6)*21)
 local w
+local patterns={}
 for _,o in pairs(meshes) do
   if o.wheel then
+    local start=o.vertices[1]
+    local signature=string.format('%.4f:%.4f',start.x,start.z)
+    assert(not patterns[signature],'identical deposits on different wheels')
+    patterns[signature]=true
+    for k=1,#o.vertices,21 do
+      local centre=o.vertices[k]
+      assert(centre.y>0 and centre.x^2+centre.z^2<.35^2,'patch outside wheel')
+    end
     local p=o.pos-origin
     local axis=o.rot*vec3(0,1,0)
     assert(math.abs(math.abs(p.x)-.8)<.001 and p.x*axis.x>.79)
@@ -162,14 +179,14 @@ for i=1,120 do
   m.sweep({43,0,0,origin.z+.2,vx=0,vy=-10,fx=0,fy=-1},{[43]=origin.z+.95})
   tick(1,1/30)
 end
-assert(shots>=8 and builds==24 and visible()==73,'expected 7 wheel/skirt + 3 panel meshes '..shots..', '..builds..', '..visible())
+assert(shots>=8 and builds==24 and visible()==46,'expected 7 wheel/skirt + 3 panel meshes '..shots..', '..builds..', '..visible())
 vd.nodes[41].pos.z=1.2
 tick(1)
-assert(visible()==63,'opened hood still has deposits')
+assert(visible()==45,'opened hood still has deposits')
 m.beforeCollision()
 assert(visible()==0)
 tick(2)
-assert(visible()==63)
+assert(visible()==45)
 cfg.bodySnow=false
 tick(1)
 assert(visible()==40)
@@ -264,4 +281,4 @@ cfg.tyreSnow=true
 v.getNodePosition=function() error("stale mock node") end
 for i=1,20 do m.contact(0,1,0,0,.2,1,.25,1) m.update(v,.1) end
 assert(#errors==1 and not next(scene))
-return string.format('OK, 4 wheels, 3 body anchors, 1176 vertices + 3 body panels, spray packets %d; hood deformation, braking, melt, glass to hood and hood to bumper at 8-60 FPS (bumper %.3f to %.3f), 0 rebuilds, %.4fms per wheel/skirt update in mock',shots,initial,first,elapsed)
+return string.format('OK, 4 wheels, 3 body anchors, %d vertices + 3 body panels, spray packets %d; hood deformation, braking, melt, glass to hood and hood to bumper at 8-60 FPS (bumper %.3f to %.3f), 0 rebuilds, %.4fms per wheel/skirt update in mock',initialGeometry,shots,initial,first,elapsed)

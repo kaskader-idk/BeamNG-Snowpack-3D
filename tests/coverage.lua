@@ -1,5 +1,5 @@
 -- Flat render model with a two-frame GPU delay. Check world-space coverage.
-dofile(assert(os.getenv("BEAMNG_HOME"),"Set BEAMNG_HOME").."/lua/common/mathlib.lua")
+dofile('tools/test-mathlib.lua')
 package.path="src/lua/ge/extensions/?.lua;"..package.path
 local tris=0
 local layer=require("snowpackLayer")

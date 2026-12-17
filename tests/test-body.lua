@@ -1,4 +1,4 @@
-dofile(assert(os.getenv("BEAMNG_HOME"),"Set BEAMNG_HOME").."/lua/common/mathlib.lua")
+dofile('tools/test-mathlib.lua')
 package.path="src/lua/ge/extensions/?.lua;"..package.path
 local f=require("snowpack/field")
 local h,mask,probes=0,1,0

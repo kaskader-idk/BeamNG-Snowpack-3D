@@ -179,13 +179,18 @@ local function contacts(id, packet, origin)
           forces[#forces+1] = string.format('[%d]=%.4f',wheel,strength)
           peak = max(peak,strength)
         end
+        -- A briefly unloaded tyre leaves a shallower mark. Keep its load
+        -- reference with this vehicle's contact, so a gap resets it and
+        -- other vehicles with the same wheel number cannot affect it.
+        local reference=old and max(load,old.load*(1-elapsed)) or load
         if not old or distance > 0.025^2 or (slip>1.3 and simClock-old.time>0.08)
             or simClock-old.time > min(1,lifetime*0.02) then
           local a = old or {x=x, y=y, z=h}
-          field.press(a.x,a.y,a.z,x,y,h,width,load,slip,dirty,span)
+          field.press(a.x,a.y,a.z,x,y,h,width,load,slip,dirty,span,load<.55*reference,a.cover or cover,cover)
           presses = presses+1
-          now[wheel] = {x=x, y=y, z=h, time=simClock}
+          now[wheel] = {x=x, y=y, z=h, time=simClock, load=reference, cover=cover}
         else
+          old.load=reference
           now[wheel] = old
         end
       end

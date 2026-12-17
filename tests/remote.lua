@@ -1,5 +1,5 @@
 -- AI tracks outside the near patch. Simulate a two-frame render delay.
-dofile(assert(os.getenv("BEAMNG_HOME"),"Set BEAMNG_HOME").."/lua/common/mathlib.lua")
+dofile('tools/test-mathlib.lua')
 package.path="src/lua/ge/extensions/?.lua;"..package.path
 local field=require('snowpack/field')
 local mesh=require('snowpack/mesh')

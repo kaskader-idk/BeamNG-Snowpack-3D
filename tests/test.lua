@@ -1,4 +1,4 @@
-dofile(assert(os.getenv("BEAMNG_HOME"),"Set BEAMNG_HOME").."/lua/common/mathlib.lua")
+dofile('tools/test-mathlib.lua')
 local vel = vec3(3,-4,2)
 local nodes = {
   [0] = vec3(-0.2,0,0.4), [1] = vec3(0.2,0,0.4), [2] = vec3(-0.135,0.02,0.03),

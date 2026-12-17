@@ -23,6 +23,8 @@ local uploadDelay = 2
 local triangles=0
 local priorX,priorY,still
 local depth, builds, live, material, hiddenFrames = 0, 0, 0, MAT, 0
+local carX,carY
+local leadX,leadY=0,0
 local allocations = {}
 
 local function makeMaterial(name,color)
@@ -56,6 +58,8 @@ function M.reset(release)
   surface.resetCanopy()
   triangles=0
   priorX,priorY,still=nil,nil,0
+  carX,carY=nil,nil
+  leadX,leadY=0,0
   farLive=0
   deleteObject(GROUP)
   hiddenFrames = 0
@@ -432,6 +436,18 @@ local function locate(x, current)
   return floor(q)
 end
 
+-- Preload about a quarter second of travel. Smooth the offset in metres
+-- so a change in frame rate, braking or reversing does not jerk the grid.
+-- Only the window moves ahead. Stamps always use measured contact points.
+local function lead(dx,dy,dt)
+  if not dt or dt<=0 then return end
+  local distance=sqrt(dx*dx+dy*dy)
+  local scale=distance>.004 and min(.24/dt,8/distance) or 0
+  local blend=1-math.exp(-dt/.1)
+  leadX=leadX+(dx*scale-leadX)*blend
+  leadY=leadY+(dy*scale-leadY)*blend
+end
+
 local function retire(t)
   -- A departing track is covered by its broad block again after its upload.
   -- Leave its last complete mesh standing until that point.
@@ -507,8 +523,14 @@ local function updateRemote(px,py,pz)
 end
 
 local function move(px,py,pz)
-  local cx,cy=locate(px,centreX),locate(py,centreY)
-  if centreX==cx and centreY==cy then return end
+  local x,y=locate(px,carX),locate(py,carY)
+  -- Keep the 3x3 core on the car, inside the 7x7 patch. With the distant
+  -- grid disabled the outside strip fades out, so reserve that strip too.
+  local shift=radius-(viewRange==0 and 2 or 1)
+  local cx=max(x-shift,min(x+shift,locate(px+leadX,centreX)))
+  local cy=max(y-shift,min(y+shift,locate(py+leadY,centreY)))
+  if centreX==cx and centreY==cy and carX==x and carY==y then return end
+  carX,carY=x,y
   centreX,centreY=cx,cy
   local limit=min(120,viewRange*.62)
   for _,t in pairs(tracks) do
@@ -529,7 +551,7 @@ local function move(px,py,pz)
         tracks[k],trackCount=nil,trackCount-1
       end
       local edge=viewRange==0 and max(abs(dx),abs(dy))==radius
-      local near=abs(dx)<=1 and abs(dy)<=1
+      local near=abs(tx-carX)<=1 and abs(ty-carY)<=1
       if not t then
         t={tx=tx,ty=ty,x=tx*size,y=ty*size,k=k,edge=edge}
         sample(t,px,py,pz)
@@ -585,12 +607,14 @@ function M.update(px,py,pz,dirty,dt,sim)
   end
   frame=frame+1
   surface.updateCanopy(depth,dt,sim)
-  local movement=priorX and (px-priorX)^2+(py-priorY)^2 or 0
+  local dx,dy=px-(priorX or px),py-(priorY or py)
+  local movement=dx*dx+dy*dy
   local fast=movement>.45^2
   still=movement<.006^2 and min(5,still+1) or 0
   priorX,priorY=px,py
   slow=((dt or 0)>.024 or fast) and 14 or max(0,slow-1)
   publish()
+  lead(dx,dy,dt)
   move(px,py,pz)
   for k in pairs(dirty) do
     local t=tiles[k]
@@ -599,7 +623,7 @@ function M.update(px,py,pz,dirty,dt,sim)
     dirty[k]=nil
   end
   local now=field.now()
-  local best,waiting=0,0
+  local best,budget=0,slow>0 and 5 or 3
   for _,t in pairs(tiles) do
     if (t.revisit and now>=t.revisit) or (t.retry and frame>=t.retry)
         or (t.refine and frame>=t.refine) then t.dirty=true end
@@ -607,29 +631,22 @@ function M.update(px,py,pz,dirty,dt,sim)
       t.wait=(t.wait or 0)+1
       local d2=(t.x+size*.5-px)^2+(t.y+size*.5-py)^2
       t.priority=d2-(t.stamped and 90 or 0)-t.wait*6
-      if not t.due then waiting=waiting+1 end
     end
   end
-  -- Always process tyre and blade stamps before doing any background work.
-  for i=1,min(waiting,slow>0 and 5 or 3) do
+  -- A fresh stamp can use the rotating buffer while the previous revision
+  -- is uploading. Count these builds against the normal budget and allow
+  -- at most one extra for a contact at the car. A newly sampled tile already
+  -- includes this frame's history, so never submit it twice in one frame.
+  for i=1,budget+1 do
     local nextTile
     for _,t in pairs(tiles) do
-      if t.dirty and not t.due and (not nextTile or t.priority<nextTile.priority) then nextTile=t end
+      if t.dirty and (i<=budget or (t.stamped and t.near)) and
+          (not t.due or (t.stamped and not t.blank and not t.follow and t.due<frame+uploadDelay)) and
+          (not nextTile or t.priority<nextTile.priority) then nextTile=t end
     end
     if not nextTile then break end
     refresh(nextTile,px,py,pz)
     best=best+1
-  end
-  -- A single extra upload on slow frames is reserved for the nearest
-  -- blocked contact. Do not double the work for the whole grid.
-  if (dt or 0)>.04 and best<4 then
-    local follow
-    for _,t in pairs(tiles) do
-      if t.due and t.mesh and not t.blank and not t.follow and t.near and
-          t.stamped and not t.retry and field.lookup(t.k) and
-          (not follow or t.priority<follow.priority) then follow=t end
-    end
-    if follow then refresh(follow,px,py,pz) best=best+1 end
   end
   -- At most one background trail build. Keep periodic capacity for
   -- expired tracks even with a continuous stream of traffic.
@@ -647,7 +664,7 @@ function M.update(px,py,pz,dirty,dt,sim)
       end
     end
   end
-  distant.update(px,py,pz,centreX,centreY,frame,best>=3 or slow>0)
+  distant.update(px,py,pz,carX,carY,frame,best>=3 or slow>0)
 end
 
 function M.stats()

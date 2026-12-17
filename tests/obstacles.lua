@@ -1,4 +1,4 @@
-dofile(assert(os.getenv("BEAMNG_HOME"),"Set BEAMNG_HOME").."/lua/common/mathlib.lua")
+dofile('tools/test-mathlib.lua')
 package.path='./src/lua/ge/extensions/?.lua;'..package.path
 local reports={}
 local function report(fmt,...) reports[#reports+1]=fmt:format(...) end

@@ -1,4 +1,4 @@
-dofile(assert(os.getenv("BEAMNG_HOME"),"Set BEAMNG_HOME").."/lua/common/mathlib.lua")
+dofile('tools/test-mathlib.lua')
 package.path="src/lua/ge/extensions/?.lua;"..package.path
 package.loaded['snowpack/surface']={contact=function(x,y,z) return 0,1 end}
 package.loaded['snowpack/powder']={factor=function() return 1 end}

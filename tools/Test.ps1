@@ -17,7 +17,7 @@ try {
     }
     $files = Get-ChildItem -LiteralPath tests -File -Filter '*.lua' | Sort-Object Name
     if ($Standalone) {
-        $files = $files | Where-Object Name -In 'terrain14.lua','displacement.lua','test-field.lua','banks.lua','contour.lua','trees.lua'
+        $files = $files | Where-Object Name -In 'terrain14.lua','displacement.lua','test-field.lua','banks.lua','contour.lua','trees.lua','lag.lua','noloss.lua'
     }
     foreach ($case in $files) {
         Write-Host $case.Name

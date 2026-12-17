@@ -138,7 +138,7 @@ end
 
 -- Sweep a tyre or body footprint along a measured segment in lattice units.
 -- Neighbouring tiles both store their common edge, including negative coords.
-local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cutB, transport, maxSpan, thickA, thickB)
+local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cutB, transport, maxSpan, thickA, thickB, light)
   thickA, thickB = thickA or 1, thickB or thickA or 1
   ax, ay, bx, by = ax / STEP, ay / STEP, bx / STEP, by / STEP
   local dx, dy, dz = bx - ax, by - ay, bz - az
@@ -153,11 +153,13 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
   local spin = clamp((abs(slip) - 0.6) / 5)
   local pressure = clamp(load / (width * 24000))
   local imprint = 0.43 + 0.41 * sqrt(pressure) + 0.14 * spin
+  if light then imprint = .05 + .22 * sqrt(pressure) end
   local r = width * 0.5 / STEP + spin * 0.44
   local shoulder = transport and (.6+(blade and 7 or 3.4)*min(1.2,max(thickA,thickB))) or cutA and 2.45 or 1.65 + 0.8 * spin
   local crown = transport and min(1.35,(blade and .38 or .31)/max(.01,nominal or thickB))
+  local lift = not cutA and width*imprint/(2*shoulder*STEP*1.4)
   local reach = r + shoulder
-  local removed, slope, span = 0
+  local removed, placed, slope, span = 0, 0
   -- Restrict long diagonal sweeps to the strip around the contact path.
   if abs(dy) > reach then
     slope, span = dx/dy, reach * sqrt(len2) / abs(dy)
@@ -210,21 +212,30 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
               -- packed snow a little further, but cannot cut below the road.
               local settle = max(0, -old) * 0.19
               nextHeight = min(old, -min(0.96, imprint + settle) * profile)
-            elseif inv > 0 and along >= -1e-7 and along <= len2 + 1e-7 and old >= 0 then
-              -- Place displaced powder along the sides, not in a sequence
-              -- of rings ahead of / behind each tyre.
+            elseif old >= 0 and (inv == 0 or along >= -1e-7) then
+              -- The leading half of the tyre pushes up a rounded wave.
+              -- The next pass picks its centre back up, leaving the two
+              -- shoulders in place. Never add a ring at the trailing end.
               local a = (d - 0.4) / (shoulder - 0.4)
-              nextHeight = max(old, (0.19 + spin * 0.19) * imprint * 4 * a * (1 - a))
-            elseif old >= 0 and inv == 0 then
-              local a = (d - 0.4) / (shoulder - 0.4)
-              nextHeight = max(old, (0.08 + spin * 0.16) * imprint * 4 * a * (1 - a))
+              local profile = 4*a*(1-a)
+              local height = inv==0 and (.08+spin*.16) or (.34+spin*.15)
+              if inv>0 and along>len2 then height = height + .27*(along-len2)*sqrt(inv/dist2) end
+              -- Broaden the crest against the tread edge. Estimate its
+              -- ceiling in metres from the cut per metre of travel and
+              -- both shoulders. The exact budget is applied after sampling.
+              local thick=thickA+(thickB-thickA)*s
+              local cap=min(.34,max(.12,lift*thick))
+              local peak=min(height*imprint,cap/max(.001,thick))
+              nextHeight=max(old,peak*profile*(2-profile))
             end
             if nextHeight and (abs(nextHeight - old) > 0.0001 or (not cutA and d < 0 and old < 0)) then
               -- The neighbouring tile also stores edge samples. Count them once.
-              if transport and i < ox+N and j < oy+N then
-                removed = removed + (old-nextHeight)*(thickA+(thickB-thickA)*s)
+              local change = nextHeight-old
+              if (transport or not cutA) and i < ox+N and j < oy+N then
+                local amount = change*(thickA+(thickB-thickA)*s)
+                if amount<0 then removed=removed-amount else placed=placed+amount end
               end
-              write(t,p,z,nextHeight,transport and nextHeight-old)
+              write(t,p,z,nextHeight,change)
               dirty[k] = true
             end
           end
@@ -232,13 +243,32 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
       end
     end
   end
-  return removed * STEP * STEP
+  return removed * STEP * STEP, placed * STEP * STEP
 end
-function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan)
-  sweep(ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan)
+function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,light,thickA,thickB)
+  M.beginTransfer(thickA)
+  local removed,placed=sweep(ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan,thickA,thickB,light)
+  -- A turn on a pre-cut track can expose fresh shoulders with little
+  -- powder left to move. Limit every deposit, including tile-edge copies,
+  -- to the material actually lifted by this pass.
+  if placed>removed then
+    local scale=removed/placed
+    for i=1,transfer do
+      local q=deltas[i]
+      if q>0 then
+        local t,p=refs[i],ids[i]
+        t.amount[p]=t.amount[p]-q*(1-scale)
+        deltas[i]=q*scale
+      end
+    end
+    placed=removed
+  end
+  M.settle(removed,placed)
+  return removed,placed
 end
 function M.push(ax,ay,az,bx,by,bz,cutA,cutB,dirty,transport,maxSpan,thickA,thickB)
-  return sweep(ax,ay,az,bx,by,bz,0.38,0,0,dirty,cutA,cutB,transport,maxSpan,thickA,thickB)
+  local removed=sweep(ax,ay,az,bx,by,bz,0.38,0,0,dirty,cutA,cutB,transport,maxSpan,thickA,thickB)
+  return removed
 end
 
 -- Return the actual volume received by the lattice, in cubic metres.
