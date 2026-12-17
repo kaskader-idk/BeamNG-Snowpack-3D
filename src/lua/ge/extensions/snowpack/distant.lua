@@ -5,6 +5,7 @@ local field=require('snowpack/field')
 local surface=require('snowpack/surface')
 local roads=require('snowpack/roads')
 local edges=require('snowpack/edges')
+local contour=require('snowpack/contour')
 local M={}
 local min,max,abs,sqrt,sin,floor=math.min,math.max,math.abs,math.sqrt,math.sin,math.floor
 local block=8*field.size
@@ -77,9 +78,13 @@ local function sample(t,n,pz)
       powder[k]=depth*mask
     end
   end
-  surface.repair(base,powder,cells,n,step,t.x,t.y,depth,dirt)
+  local _,broken=surface.repair(base,powder,cells,n,step,t.x,t.y,depth,dirt)
   surface.scatter(base,powder,n,step,t.x,t.y,depth)
-  t.shiftX,t.shiftY=edges.round(base,powder,cells,n,step,t.x,t.y)
+  if broken and step<=.81 then surface.soften(base,powder,n,step) end
+  t.contour=broken and contour.sample(base,cells,n,step,t.x,t.y)
+  t.eaves=contour.roof(roof,n,step,t.x,t.y,edges.prune)
+  t.shiftX,t.shiftY=nil,nil
+  if broken and not t.contour then t.shiftX,t.shiftY=edges.round(base,powder,cells,n,step,t.x,t.y) end
   t.dirt,t.roof,t.sampleDepth=dirt,roof,depth
   t.base,t.powder,t.cells,t.n,t.lastZ=base,powder,cells,n,pz
 end
@@ -150,18 +155,21 @@ local function render(t)
   end
   for i=#faces,nf+1,-1 do faces[i]=nil end
   if nf==0 then stage(t,nil) return end
-  stage(t,edges.finish(s,n,step,t.dirt,t.roof,depth))
+  edges.finish(s,n,step,t.dirt,t.roof,depth)
+  stage(t,contour.finish(s,t,n,depth,false,tracksHere))
 end
 
 -- In aerial views the free camera may be nowhere near the car. Stream a
 -- second set around the ground in view. Overlapping blocks are shared.
 local function focus(px,py,pz)
-  if not getCameraPosition then return px,py end
-  local p=getCameraPosition()
+  local position=core_camera and core_camera.getPosition or getCameraPosition
+  if not position then return px,py end
+  local p=position()
   if not p or (p.x-px)^2+(p.y-py)^2<16^2 then return px,py end
   local x,y=p.x,p.y
-  if getCameraQuat then
-    local f=getCameraQuat()*upWorld
+  local rotation=core_camera and core_camera.getQuat or getCameraQuat
+  if rotation then
+    local f=rotation()*upWorld
     if f.z < -0.15 and p.z>pz+5 then
       local dist=min(160,(pz-p.z)/f.z)
       x,y=x+f.x*dist,y+f.y*dist

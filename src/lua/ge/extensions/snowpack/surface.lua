@@ -62,8 +62,34 @@ end
 -- *opposite* sides keeps the corners of buildings dry. A tall, narrow
 -- bridge allows windblown snow under its deck. A twig hardly blocks it.
 local function porous(x,y,z,r)
-  return (not roofRay(x-r,y,z) and not roofRay(x+r,y,z))
-      or (not roofRay(x,y-r,z) and not roofRay(x,y+r,z))
+  local west=not roofRay(x-r,y,z)
+  local east=not roofRay(x+r,y,z)
+  if west and east then return true end
+  local south=not roofRay(x,y-r,z)
+  local north=not roofRay(x,y+r,z)
+  if south and north then return true end
+  if r<=1.26 then return false end
+  -- At the edge of a crossing the centre of an open chord need not be
+  -- the sample itself. Check asymmetric spans of the same total length.
+  local short,long=.5*r,1.5*r
+  if west and not roofRay(x-short,y,z) and not roofRay(x+long,y,z)
+    or east and not roofRay(x+short,y,z) and not roofRay(x-long,y,z)
+    or south and not roofRay(x,y-short,z) and not roofRay(x,y+long,z)
+    or north and not roofRay(x,y+short,z) and not roofRay(x,y-long,z) then return true end
+  -- A diagonal span can block both axes. Require continued cover along
+  -- its length so that the open quadrants of a house corner stay dry.
+  local d=r*.70710678
+  for sign=-1,1,2 do
+    local left,right=not roofRay(x-d,y-sign*d,z),not roofRay(x+d,y+sign*d,z)
+    if (left or right) and roofRay(x-d,y+sign*d,z) and roofRay(x+d,y-sign*d,z) then
+      if left and right or
+        left and not roofRay(x-.5*d,y-sign*.5*d,z) and not roofRay(x+1.5*d,y+sign*1.5*d,z) or
+        right and not roofRay(x+.5*d,y+sign*.5*d,z) and not roofRay(x-1.5*d,y-sign*1.5*d,z) then
+        return true
+      end
+    end
+  end
+  return false
 end
 local function exposure(x,y,z,ceiling)
   if not ceiling then return 1 end
@@ -272,7 +298,7 @@ function M.repair(base,powder,cells,n,step,x0,y0,depth,dirt)
     end
   end
   if broken then edges.prune(cells,n,base) end
-  return misses
+  return misses,broken
 end
 
 -- Add wind-blown snow along changes of height and walls. Use the repaired
@@ -280,8 +306,47 @@ end
 local function bank(h,z,p)
   if not h then return .52 end
   if roadStage>=5 and p==0 and abs(h-z)<.24 then return .68 end
-  return min(1,max(0,(h-z-.24)/.54))
+  -- Low rails let wind through. Avoid exaggerating individual curb
+  -- samples as if every railing post were a continuous tall wall.
+  return min(1,max(0,(h-z-.36)/1.16))
 end
+
+-- A sloping curb may be hit by just one sample in every second row.
+-- Spread the extra depth over the adjacent road surface, never across
+-- a drop or onto bare ground. Work with unmodified input on both axes.
+local function soften(base,powder,n,step)
+  local stride=n+1
+  local work={}
+  -- A border vertex belongs to two different neighbourhoods. Its
+  -- elevation must be identical on both sides of a partial cell.
+  for j=1,n-1 do
+    for i=1,n-1 do
+      local k=j*stride+i+1
+      local h=base[k]
+      if h and powder[k]>.04 then
+        local low,high,level,count=h,h,0,0
+        for r=max(0,j-1),min(n,j+1) do
+          for c=max(0,i-1),min(n,i+1) do
+            local f=r*stride+c+1
+            local z=base[f]
+            if z then
+              low,high=min(low,z),max(high,z)
+              if abs(h-z)<step*.57 and powder[f]>.04 then
+                level,count=level+z+powder[f],count+1
+              end
+            end
+          end
+        end
+        if high-low>.35 and count>1 then
+          local delta=level/count-h-powder[k]
+          work[k]=max(.03,powder[k]+max(-.15,min(.075,delta*.83)))
+        end
+      end
+    end
+  end
+  for k,v in pairs(work) do powder[k]=v end
+end
+M.soften=soften
 function M.scatter(base,P,n,step,x0,y0,depth)
   local stride=n+1
   for j=0,n do
@@ -320,68 +385,8 @@ function M.contact(x,y,tyreZ,maxDepth)
   if mask>0 then return z,mask,dirt end
 end
 
--- A collision hull cannot describe individual branches. Follow the
--- parent's existing opacity cutouts, with a saturating snow load: a
--- metre on the ground mustn't produce metre-thick boxes on leaves.
-local canopy,scan,nextScan,index,weight={},nil,0,1,-1
-local function adjust(name,nature,restore)
-  local old=canopy[name]
-  local kind=nature.getKind(name)
-  if kind~='leaf' and kind~='bark' then return end
-  local layer=nature.snowBase(name)
-  if not layer then return end
-  local m=scenetree.findObject(name)
-  if not m or not m.getField or not m.reload then return end
-  local mapName=m:getField('opacityDetailMap',layer)
-  if not mapName or not mapName:lower():find('snowweather',1,true) then return end
-  local id=m:getId()
-  local value=tonumber(m:getField('opacityFactor',layer))
-  local pattern=tonumber(m:getField('detailOpacityMapStrength',layer))
-  if not value or not pattern then return end
-  local ours=old and old.id==id and old.layer==layer and abs(value-old.v)<.0001 and abs(pattern-old.p)<.0001
-  local v,p
-  if restore then
-    if not ours then return end
-    v,p=old.value,old.pattern
-  else
-    if not ours then old={id=id,layer=layer,value=value,pattern=pattern} end
-    local leaf=kind=='leaf'
-    v=min(1,(leaf and .56 or .31)+weight*(leaf and .48 or .42))
-    p=max(.10,(leaf and .83 or .97)-weight*(leaf and .76 or .58))
-    old.v,old.p=v,p
-    canopy[name]=old
-  end
-  if abs(v-value)+abs(p-pattern)<.0001 then return end
-  m:setField('opacityFactor',layer,tostring(v))
-  m:setField('detailOpacityMapStrength',layer,tostring(p))
-  if m.flush then m:flush() end
-  m:reload()
-  return true
-end
-function M.resetCanopy()
-  for name in pairs(canopy) do pcall(adjust,name,snowWeather_nature,true) end
-  canopy,scan,nextScan,index,weight={},nil,0,1,-1
-end
-function M.updateCanopy(depth,dt)
-  local nature=snowWeather_nature
-  if not (nature and nature.snowBase and nature.getKind) then return end
-  nextScan=nextScan-(dt or 0)
-  if not scan and nextScan<=0 then
-    nextScan=14
-    local s=require('snowWeather/settings').values
-    local snow=s.snowfall and (tonumber(s.intensity) or .5) or 0
-    weight=math.floor(10*min(1,.79*(1-math.exp(-depth*5))+.24*snow)+.5)*.1
-    scan,index=scenetree.findClassObjects('Material') or {},1
-  end
-  if not scan then return end
-  -- At most one reload per frame. Never touch the file, the foliage
-  -- texture itself, a hidden layer or the parent's settings.
-  for _=1,48 do
-    local name=scan[index]
-    if not name then scan=nil nextScan=14 break end
-    index=index+1
-    local ok,changed=pcall(adjust,name,nature,false)
-    if ok and changed then break end
-  end
-end
+local trees=require('snowpack/trees')
+M.updateCanopy=trees.update
+M.resetCanopy=trees.reset
+M.hideCanopy=trees.hide
 return M

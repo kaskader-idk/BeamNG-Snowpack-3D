@@ -1,14 +1,24 @@
 #!/bin/sh
-# Führt die Tests mit der mitgelieferten Lua 5.1 aus (LuaJIT ist nicht
-# nötig). Das BeamNG-mathlib lädt im Kompatibilitätsweg, sobald eine
-# FFI-Attrappe auf dem Paketpfad liegt.
-set -e
+# One process per test. Use LuaJIT when available, or plain Lua 5.1.
+set -eu
 cd "$(dirname "$0")/.."
-LUA=${LUA:-../tools/lua51/lua5.1.exe}
-: "${BEAMNG_HOME:=D:/SteamLibrary/steamapps/common/BeamNG.drive}"
-export BEAMNG_HOME
-for test in ${*:-tests/terrain14.lua tests/displacement.lua tests/test-field.lua tests/test-body.lua tests/test-field-integration.lua tests/coverage.lua tests/controls.lua tests/options.lua tests/obstacles.lua tests/forces.lua tests/remote.lua tests/slow.lua tests/test.lua tests/lag.lua tests/clumps.lua tests/noloss.lua}; do
-  printf '%-24s ' "$(basename "$test")"
-  "$LUA" "$test" >/dev/null
+if [ -z "${LUA:-}" ]; then
+  if command -v luajit >/dev/null 2>&1; then LUA=luajit
+  elif [ -x ../tools/lua51/lua5.1.exe ]; then LUA=../tools/lua51/lua5.1.exe
+  else LUA=lua5.1
+  fi
+fi
+if [ "$#" -eq 0 ]; then
+  if [ -f "${BEAMNG_HOME:-}/lua/common/mathlib.lua" ]; then
+    set -- tests/*.lua
+  else
+    printf '%s\n' 'Without BEAMNG_HOME, running the standalone tests.'
+    set -- tests/terrain14.lua tests/displacement.lua tests/test-field.lua tests/banks.lua \
+      tests/contour.lua tests/trees.lua tests/lag.lua tests/noloss.lua
+  fi
+fi
+for test in "$@"; do
+  printf '%-28s ' "$(basename "$test")"
+  "$LUA" "$test"
   echo OK
 done

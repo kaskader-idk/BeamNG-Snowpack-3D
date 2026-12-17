@@ -15,29 +15,16 @@ end
 M.smooth = smooth
 
 local tiles, count, clock, serial = {}, 0, 0, 0
--- Every write that changes the surface sets this flag. The extension uses
--- it to refresh the fine surface in the same frame, however low the FPS is.
-local touched = false
-local transfer, nominal
+local transfer, nominal, blade
 local refs, ids, deltas = {}, {}, {}
--- A press records what it wrote, so whatever it compresses can be pushed
--- into the berms along the path instead of disappearing under the wheel.
-local pressed, spot
 function M.reset()
   tiles, count, clock, serial = {}, 0, 0, 0
-  touched = false
-  transfer,nominal,refs,ids,deltas,pressed,spot=nil,nil,{},{},{},nil,nil
+  transfer,nominal,blade,refs,ids,deltas=nil,nil,nil,{},{},{}
 end
 function M.advance(dt, seconds)
   clock = clock + max(0, dt) / max(10, seconds)
 end
 function M.now() return clock end
--- Read and clear the change flag in one step.
-function M.touched()
-  local value = touched
-  touched = false
-  return value
-end
 function M.count() return count end
 
 -- Also remove the border copies or returning to a half-evicted track would
@@ -95,8 +82,8 @@ M.read = read
 -- Heights alone cannot describe compaction. Track the extra loose-snow
 -- equivalent per cell, under the same cache and expiry policy as the rut.
 -- Reuse one transaction buffer for a complete blade or chassis sweep.
-function M.beginTransfer(depth)
-  transfer,nominal=0,depth
+function M.beginTransfer(depth,plough)
+  transfer,nominal,blade=0,depth,plough
 end
 local function write(t,p,z,value,change)
   local packed=t.packed
@@ -107,13 +94,7 @@ local function write(t,p,z,value,change)
     transfer=transfer+1
     refs[transfer],ids[transfer],deltas[transfer]=t,p,change
   end
-  if pressed and change and change<0 and spot then
-    local n=pressed.n+1
-    pressed.n=n
-    pressed.t[n],pressed.p[n],pressed.z[n],pressed.d[n]=t,p,spot.z,-change
-  end
   t.amount[p], t.z[p], t.at[p] = value,z,clock
-  touched = true
 end
 function M.settle(removed,placed)
   -- The banks carry up to 2.6 times their own volume in powder. The
@@ -131,7 +112,7 @@ function M.settle(removed,placed)
     end
     refs[i]=nil
   end
-  transfer,nominal=nil,nil
+  transfer,nominal,blade=nil,nil,nil
 end
 
 -- Resistance samples the *previous* shape, so the axle behind a front tyre
@@ -157,7 +138,7 @@ end
 
 -- Sweep a tyre or body footprint along a measured segment in lattice units.
 -- Neighbouring tiles both store their common edge, including negative coords.
-local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cutB, transport, maxSpan, thickA, thickB, gravity)
+local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cutB, transport, maxSpan, thickA, thickB, light)
   thickA, thickB = thickA or 1, thickB or thickA or 1
   ax, ay, bx, by = ax / STEP, ay / STEP, bx / STEP, by / STEP
   local dx, dy, dz = bx - ax, by - ay, bz - az
@@ -172,10 +153,13 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
   local spin = clamp((abs(slip) - 0.6) / 5)
   local pressure = clamp(load / (width * 24000))
   local imprint = 0.43 + 0.41 * sqrt(pressure) + 0.14 * spin
+  if light then imprint = .05 + .22 * sqrt(pressure) end
   local r = width * 0.5 / STEP + spin * 0.44
-  local shoulder = transport and min(2,0.5+thickB*1.5) or cutA and 2.45 or 1.65 + 0.8 * spin
+  local shoulder = transport and (.6+(blade and 7 or 3.4)*min(1.2,max(thickA,thickB))) or cutA and 2.45 or 1.65 + 0.8 * spin
+  local crown = transport and min(1.35,(blade and .38 or .31)/max(.01,nominal or thickB))
+  local lift = not cutA and width*imprint/(2*shoulder*STEP*1.4)
   local reach = r + shoulder
-  local removed, slope, span = 0
+  local removed, placed, slope, span = 0, 0
   -- Restrict long diagonal sweeps to the strip around the contact path.
   if abs(dy) > reach then
     slope, span = dx/dy, reach * sqrt(len2) / abs(dy)
@@ -201,7 +185,6 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
           if dist2 < reach * reach then
             local d = sqrt(dist2) - r
             local p, z = (j - oy) * SIDE + i - ox + 1, az + dz * s
-            if pressed then spot=spot or {z=z} spot.z=z end
             t = t or obtain(k, dirty)
             local old = read(t, p, z)
             local nextHeight
@@ -214,7 +197,10 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
                 -- the very same path cannot dig the bevel deeper each tick.
                 local edge = transport and shoulder or .4
                 local weight = smooth((edge - d) / (edge + .76))
-                nextHeight = min(old,max(0,old)*(1-weight) - cut*weight)
+                -- Clip to a fixed envelope. Multiplying an existing ridge
+                -- by this weight on every overlapping pass makes it collapse
+                -- into a sharp edge at the end of the blade's footprint.
+                nextHeight = min(old,(crown or max(0,old))*(1-weight) - cut*weight)
               elseif not transport and d >= 0.4 and cut > 0 and old >= 0 and inv > 0
                   and along >= -1e-7 and along <= len2 + 1e-7 then
                 local a = (d - 0.4) / (shoulder - 0.4)
@@ -225,27 +211,31 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
               -- The first pass compacts loose grains. Later passes settle
               -- packed snow a little further, but cannot cut below the road.
               local settle = max(0, -old) * 0.19
-              -- A wheel held up by the spring may not dig deeper than the
-              -- snow it actually rests in, otherwise snow vanishes under
-              -- it. What it would have dug goes into the side berms below.
-              local limit = min(0.96, imprint + settle)
-              if gravity then limit = min(limit, max(0.05, -old * 1.7)) end
-              nextHeight = min(old, -limit * profile)
-            elseif inv > 0 and along >= -1e-7 and along <= len2 + 1e-7 and old >= 0 then
-              -- Place displaced powder along the sides, not in a sequence
-              -- of rings ahead of / behind each tyre.
+              nextHeight = min(old, -min(0.96, imprint + settle) * profile)
+            elseif old >= 0 and (inv == 0 or along >= -1e-7) then
+              -- The leading half of the tyre pushes up a rounded wave.
+              -- The next pass picks its centre back up, leaving the two
+              -- shoulders in place. Never add a ring at the trailing end.
               local a = (d - 0.4) / (shoulder - 0.4)
-              nextHeight = max(old, (0.19 + spin * 0.19) * imprint * 4 * a * (1 - a))
-            elseif old >= 0 and inv == 0 then
-              local a = (d - 0.4) / (shoulder - 0.4)
-              nextHeight = max(old, (0.08 + spin * 0.16) * imprint * 4 * a * (1 - a))
+              local profile = 4*a*(1-a)
+              local height = inv==0 and (.08+spin*.16) or (.34+spin*.15)
+              if inv>0 and along>len2 then height = height + .27*(along-len2)*sqrt(inv/dist2) end
+              -- Broaden the crest against the tread edge. Estimate its
+              -- ceiling in metres from the cut per metre of travel and
+              -- both shoulders. The exact budget is applied after sampling.
+              local thick=thickA+(thickB-thickA)*s
+              local cap=min(.34,max(.12,lift*thick))
+              local peak=min(height*imprint,cap/max(.001,thick))
+              nextHeight=max(old,peak*profile*(2-profile))
             end
             if nextHeight and (abs(nextHeight - old) > 0.0001 or (not cutA and d < 0 and old < 0)) then
               -- The neighbouring tile also stores edge samples. Count them once.
-              if transport and i < ox+N and j < oy+N then
-                removed = removed + (old-nextHeight)*(thickA+(thickB-thickA)*s)
+              local change = nextHeight-old
+              if (transport or not cutA) and i < ox+N and j < oy+N then
+                local amount = change*(thickA+(thickB-thickA)*s)
+                if amount<0 then removed=removed-amount else placed=placed+amount end
               end
-              write(t,p,z,nextHeight,nextHeight-old)
+              write(t,p,z,nextHeight,change)
               dirty[k] = true
             end
           end
@@ -253,73 +243,53 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
       end
     end
   end
-  return removed * STEP * STEP
+  return removed * STEP * STEP, placed * STEP * STEP
 end
-local bank
-
--- `gravity` keeps a wheel floating on a spring from imprinting deeper
--- than the snow it rests in, so a press never loses more snow than the
--- actual load can pack. The rest ends up in the berms along the path.
-function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,gravity,dirx,diry)
-  pressed={n=0,t={},p={},z={},d={}}
-  spot={z=0}
-  -- Remember every sample the sweep compresses so its volume can be
-  -- handed to the berms afterwards. The sweep itself knows which samples
-  -- it really wrote.
-  gravity = gravity and true or nil
-  local ok,removed=pcall(sweep,ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan,nil,nil,gravity)
-  local list=pressed
-  pressed,spot=nil,nil
-  if not ok then error(removed,0) end
-  if not gravity or list.n==0 then return removed end
-  -- Push the packed snow to both sides of the tyre, weighted by how much
-  -- each sample actually lost, so nothing disappears under the wheel.
-  local volume, lx, ly, ox, oy = 0, 0, 0, 0, 0
-  for i=1,list.n do volume=volume+list.d[i]*STEP*STEP end
-  local dx,dy=bx-ax,by-ay
-  local len=sqrt(dx*dx+dy*dy)
-  if len<.2 then
-    if dirx and diry and (dirx*dirx+diry*diry)>.01 then
-      len=sqrt(dirx*dirx+diry*diry)
-      dx,dy=dirx,diry
-    else
-      dx,dy,len=0,1,1
+function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,light,thickA,thickB)
+  M.beginTransfer(thickA)
+  local removed,placed=sweep(ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan,thickA,thickB,light)
+  -- A turn on a pre-cut track can expose fresh shoulders with little
+  -- powder left to move. Limit every deposit, including tile-edge copies,
+  -- to the material actually lifted by this pass.
+  if placed>removed then
+    local scale=removed/placed
+    for i=1,transfer do
+      local q=deltas[i]
+      if q>0 then
+        local t,p=refs[i],ids[i]
+        t.amount[p]=t.amount[p]-q*(1-scale)
+        deltas[i]=q*scale
+      end
     end
+    placed=removed
   end
-  local cx,cy=(ax+bx)*.5,(ay+by)*.5
-  ox,oy=-dy/len,dx/len
-  local r=min(1.6,max(.34,width*.5+.3))
-  -- Both berms together must be able to take everything the press
-  -- compressed, otherwise snow still disappears under the wheel.
-  local cap=min(.34,max(.05,volume/max(.4,2*max(.4,len)*r*1.4)))
-  local placed=0
-  for side=-1,1,2 do
-    local ox1,oy1=cx+ox*side*(r*.9),cy+oy*side*(r*.9)
-    local ox2,oy2=bx+ox*side*(r*.9),by+oy*side*(r*.9)
-    if (ox2-ox1)^2+(oy2-oy1)^2<.01 then ox2,oy2=ox1+dx*.5,oy1+dy*.5 end
-    placed=placed+bank(ox1,oy1,az,ox2,oy2,bz,r,volume,cap,dirty,1,1)
-  end
-  return removed, placed
+  M.settle(removed,placed)
+  return removed,placed
 end
 function M.push(ax,ay,az,bx,by,bz,cutA,cutB,dirty,transport,maxSpan,thickA,thickB)
-  return sweep(ax,ay,az,bx,by,bz,0.38,0,0,dirty,cutA,cutB,transport,maxSpan,thickA,thickB)
+  local removed=sweep(ax,ay,az,bx,by,bz,0.38,0,0,dirty,cutA,cutB,transport,maxSpan,thickA,thickB)
+  return removed
 end
 
 -- Return the actual volume received by the lattice, in cubic metres.
 -- Limits are in metres above fresh snow. Taper the ceiling as well as
 -- the gain to keep saturated banks round instead of flat-topped bars.
 local targets, indices, gains, levels, floors = {}, {}, {}, {}, {}
-function bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
+function M.bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
   local dx, dy, dz = bx-ax, by-ay, bz-az
   local len = sqrt(dx*dx+dy*dy)
   if len < .01 or len > 16 or abs(dz)>1.8 or volume < .00001 then return 0 end
   thickA, thickB = thickA or 1, thickB or thickA or 1
   local placed, n = 0, 0
-  local gain = volume / (len * radius * (16/15))
+  local gain = min(cap,volume / (len * radius * (16/15)))
   local ux, uy = dx / len, dy / len
-  local reach = radius + STEP
-  local x0, x1 = ceil((min(ax,bx)-reach)/STEP), floor((max(ax,bx)+reach)/STEP)
-  local y0, y1 = ceil((min(ay,by)-reach)/STEP), floor((max(ay,by)+reach)/STEP)
+  local feather = min(.45,radius*.65)
+  -- Project the footprint onto each axis. A slow blade often advances
+  -- only a few centimetres between packets, much less than its width.
+  local reachX = radius*abs(uy) + feather*abs(ux)
+  local reachY = radius*abs(ux) + feather*abs(uy)
+  local x0, x1 = ceil((min(ax,bx)-reachX)/STEP), floor((max(ax,bx)+reachX)/STEP)
+  local y0, y1 = ceil((min(ay,by)-reachY)/STEP), floor((max(ay,by)+reachY)/STEP)
   for ty = ceil(y0/N)-1, floor(y1/N) do
     for tx = ceil(x0/N)-1, floor(x1/N) do
       local k, t = key(tx,ty), nil
@@ -337,13 +307,18 @@ function bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
           local x = i*STEP-ax
           local side = (x*uy-y*ux)/radius
           if abs(side)<1 then
-            -- Fractional coverage avoids double deposition at packet joins
-            -- and supports movement much shorter than a lattice cell.
+            -- Integrate the same smooth kernel over the length of every
+            -- segment. Its cumulative weights telescope at packet joins
+            -- and round both ends, even when a step is shorter than a cell.
             local s = x*ux+y*uy
-            local overlap = min(len,s+STEP*.5)-max(0,s-STEP*.5)
-            -- A rolling front needs rounded tips. Adjacent segments of a
-            -- V blade share the same height limit at their intersection.
-            if taper=='round' then overlap=STEP*smooth(1+min(s,len-s)/(.5*radius)) end
+            local overlap
+            if not taper then
+              overlap=smooth(.5+s/(2*feather))-smooth(.5+(s-len)/(2*feather))
+            elseif taper=='round' then
+              overlap=smooth(1+min(s,len-s)/feather)
+            else
+              overlap=smooth(min(s,len-s)/max(STEP,min(.4*len,taper)))
+            end
             if overlap>0 then
               local f=clamp(s/len)
               local z, p = az+dz*f, (j-oy)*SIDE+i-ox+1
@@ -351,14 +326,16 @@ function bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
               local old = read(t,p,z)
               local thick = thickA+(thickB-thickA)*f
               local profile=(1-side*side)^2
-              if taper and taper~='round' then profile = profile*smooth(min(s,len-s)/max(STEP,min(.4*len,taper))) end
               -- The blade can run in a 4 cm rut next to a 1.4 m bank.
               -- Limit the *fraction* as well as the estimated height so
               -- a thin source never raises a spike on its thicker neighbour.
               local ceiling=cap*profile
               if nominal and thick<nominal then ceiling=ceiling*thick/nominal end
-              if thick>.003 and old>=0 and old*thick<ceiling then
-                local add = min(ceiling - old*thick, gain*profile*overlap/STEP)
+              if taper then ceiling=ceiling*overlap end
+              if thick>.003 and old*thick<ceiling then
+                -- Crossed ruts may also receive displaced snow. Skipping
+                -- negative cells would end the bank abruptly at each rut.
+                local add = min(ceiling - old*thick, gain*profile*overlap)
                 if add>0 then
                   if i < ox+N and j < oy+N then placed = placed + add end
                   n=n+1
@@ -374,84 +351,13 @@ function bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
   end
   -- Normalize after sampling so even sub-cell sweeps use the exact same
   -- budget on both sides of a tile boundary, including four-way corners.
-  -- Two deposits can share one sample: the common edge of two tiles and
-  -- two overlapping banks. Merge them before the split, or the later
-  -- write overwrites the earlier one and that snow is gone.
-  local mark, merged = {}, {}
+  local scale = placed>0 and min(1,volume/(placed*STEP*STEP)) or 0
   for i=1,n do
     local t,p = targets[i],indices[i]
-    local key = tostring(t)..':'..p
-    local first = mark[key]
-    if first then
-      merged[first] = merged[first] + gains[i]
-    else
-      mark[key] = i
-      merged[i] = gains[i]
-    end
-  end
-  local capacity = 0
-  for i=1,n do capacity = capacity + (merged[i] or 0) end
-  local scale = capacity>0 and min(1,volume/(capacity*STEP*STEP)) or 0
-  -- Two deposits can share one sample: the common edge of two tiles and
-  -- two overlapping banks. Merge them, or the later write overwrites the
-  -- earlier one and its snow is gone.
-  local done = 0
-  for i=1,n do
-    local t,p = targets[i],indices[i]
-    local gain = merged[i]
-    if gain then
-      local change=gain*scale
-      -- Two banks can reach the same sample. Add to whatever is already
-      -- there instead of overwriting it, so no snow disappears.
-      local before = read(t,p,floors[i])
-      local height = before+change
-      -- A saturated pile spreads sideways instead of growing into a spike.
-      if taper and height > cap then
-        local spare = height-cap
-        if spare > cap*.02 then
-          spill=spill or {n=0,t={},p={},z={},d={}}
-          spill.n=(spill.n or 0)+1
-          spill.t[spill.n],spill.p[spill.n],spill.z[spill.n],spill.d[spill.n]=t,p,floors[i],spare
-        end
-        height = cap
-      end
-      write(t,p,floors[i],height,height-before)
-      -- Count what actually landed, not the sample's own estimate, or
-      -- the shared samples at a tile seam are counted twice.
-      done = done + (height-before)
-    end
+    local change=gains[i]*scale
+    write(t,p,floors[i],levels[i]+change,change)
     targets[i] = nil
   end
-  local total = min(placed, done)*STEP*STEP*scale
-  -- What a saturated pile could not hold, plus whatever this sweep could
-  -- not place at all, is spread along its base instead of vanishing.
-  local extra = capacity*STEP*STEP*scale - done*STEP*STEP*scale
-  if extra > .00001 then
-    spill=spill or {n=0,t={},p={},z={},d={}}
-    local idx=(spill.n or 0)+1
-    spill.n=idx
-    spill.t[idx],spill.p[idx],spill.z[idx],spill.d[idx]=nil,0,0,extra
-  end
-  if spill and spill.n>0 then
-    local excess=0
-    for i=1,spill.n do
-      local share=spill.d[i] or 0
-      -- Snow a pile could not hold is spread at once. Snow the sweep could
-      -- not place at all is spread three times over: it is a shortfall of
-      -- the estimate above, not a physical surplus, and the berms must
-      -- still end up holding what the tyre pressed down.
-      if not spill.t[i] then share=share*3 end
-      excess=excess+share
-      spill.d[i]=nil
-    end
-    for i=1,spill.n do spill.t[i],spill.p[i],spill.z[i]=nil,nil,nil end
-    local reach=(len+2*radius)*2*radius
-    local spread=min(.3,max(.05,excess*STEP*STEP/(max(.2,reach)*1.6)))
-    local moved=bank(ax,ay,az,bx,by,bz,radius+STEP*1.5,excess*STEP*STEP,spread,dirty,thickA,thickB)
-    total=total+moved
-    spill=nil
-  end
-  return total
+  return placed*STEP*STEP*scale
 end
-M.bank=bank
 return M

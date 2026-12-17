@@ -1,85 +1,114 @@
--- Issue #16: beim Fahren darf kein Schnee verschwinden. Was ein Rad
--- zusammendrueckt, muss als Rand liegen bleiben. Standalone-Test.
+-- Wheel contacts must conserve the loose-snow equivalent, including the
+-- rolling wave, both shoulders and the material packed beneath them.
 package.path="src/lua/ge/extensions/?.lua;"..package.path
 local f=require('snowpack/field')
-package.loaded['snowpack/surface']={contact=function() return 0,1 end}
-package.loaded['snowpack/powder']={factor=function() return 1 end}
+local step,n=f.step,f.n
 local dirty={}
+local function reset() f.reset() dirty={} end
 local function at(x,y) return f.displacement(x,y,0) end
-local function volume()
-  local moved,placed,stored=0,0,0
+local function near(a,b)
+  assert(math.abs(a-b)<1e-8,string.format('volume or seam mismatch %.10g vs %.10g',a,b))
+end
+
+-- Count each sample once, then independently compare every duplicated
+-- tile edge (including the four copies of the origin) to its owner.
+local function volume(depth)
+  local cut,bank,stored,seams=0,0,0,0
   for k in pairs(dirty) do
-    local t=f.lookup(k)
-    if t then
-      for i,value in pairs(t.amount) do
-        local col,row=(i-1)%(f.n+1),math.floor((i-1)/(f.n+1))
-        if col<f.n and row<f.n then
-          if value>0 then placed=placed+value else moved=moved-value end
-          stored=stored+(t.packed and t.packed[i] or 0)
-        end
+    local t=assert(f.lookup(k))
+    local tx=math.floor(k/16777216+.5)
+    for i,z in pairs(t.amount) do
+      local x,y=(i-1)%(n+1),math.floor((i-1)/(n+1))
+      local packed=t.packed and t.packed[i] or 0
+      if x<n and y<n then
+        local cell=(depth and depth((tx*n+x)*step) or 1)*step^2
+        if z>0 then bank=bank+z*cell else cut=cut-z*cell end
+        stored=stored+packed*cell
+      else
+        local dx,dy=x==n and 1 or 0,y==n and 1 or 0
+        local owner=assert(f.lookup(k+f.key(dx,dy)))
+        local j=i-dx*n-dy*n*(n+1)
+        near(z,assert(owner.amount[j]))
+        near(packed,owner.packed and owner.packed[j] or 0)
+        seams=seams+1
       end
     end
   end
-  return moved*f.step^2,placed*f.step^2,stored*f.step^2
+  near(cut,bank+stored)
+  assert(seams>0)
+  return cut,bank,stored
 end
-local function reset() f.reset() dirty={} end
 
--- Ein Rad, das die Feder haelt, darf nicht tiefer graben als der Schnee,
--- in dem es steht. Ohne Schwerkraft grub es weiter und der Rest verschwand.
+-- A moving wheel leaves the crest ahead. The next packet cuts through
+-- the previous crest, and the two side banks stay beside the track.
+local heavy
+for _,light in ipairs({false,true}) do
+  reset()
+  local cut,placed=f.press(-1,0,0,0,0,0,.24,3800,0,dirty,5,light)
+  local m,p,s=volume()
+  near(cut,m) near(placed,p)
+  assert(p>0 and s>0 and at(.24,0)>at(0,.24) and at(0,.24)>0)
+  near(at(0,.24),at(0,-.24))
+  near(at(-1.28,0),0)
+  near(at(0,.56),0)
+  if light then
+    assert(m<heavy and at(-.48,0)>-.3)
+  else
+    heavy=m
+    assert(at(-.48,.16)>.12,'missing shoulder beside the tread')
+  end
+  local a,b=f.press(0,0,0,.8,0,0,.24,3800,0,dirty,5,light)
+  local _,_,packed=volume()
+  near(packed,s+a-b)
+  assert(at(.24,0)<0 and at(1.04,0)>0)
+end
+
+-- Centre the crest on a lattice sample in a two-metre drift. The
+-- physical cap applies in metres even though the field stores fractions.
 reset()
-local dug,filled=0,0
+f.press(-1,-.042,0,0,-.042,0,.24,3800,0,dirty,5,false,2,2)
+near(2*at(-.48,.16),.34)
+volume(function() return 2 end)
+
+-- A single pass across a depth gradient checks that the two reported
+-- volumes account for metres of snow, not just the height fractions.
+reset()
+local function depth(x) return .1+.45*math.max(0,math.min(1,(x+2)/4)) end
+local removed,placed=f.press(-2,0,0,2,0,0,.24,3800,0,dirty,5,false,depth(-2),depth(2))
+local cut,bank=volume(depth)
+near(cut,removed) near(bank,placed)
+
+-- Repeated overlapping passes, reversals, a diagonal turn and a parked
+-- wheel all reuse old deposits. Never count them again as new powder.
+reset()
+local expected=0
+local function drive(x,y,u,v,light)
+  local m,p=f.press(x,y,0,u,v,0,.24,3800,0,dirty,5,light)
+  assert(m>=p and p>=0)
+  expected=expected+m-p
+end
 for i=0,40 do
   local x=-4+8*i/40
-  local _,placed=f.press(x-1,0,0,x,0,0,.24,3800,0,dirty,5,true)
-  filled=filled+(placed or 0)
+  drive(x-1,0,x,0,true)
 end
-local moved,placed,stored=volume()
-assert(moved>0,'no rut at all')
-assert(filled>0,'nothing pushed aside')
--- Was ein Abdruck zusammendrueckt, kommt als Wall daneben an.
--- `filled` ist der vom Lattice gemeldete Empfang der Waelle. Der
--- Rest-Unterschied zur Nettoaenderung des Rasters entsteht dadurch, dass
--- die Flanken der Waelle ausserhalb der geprueften Kacheln liegen; er
--- waechst nicht mit der Zahl der Abdruecke (siehe einzelner Abdruck).
-local lost=moved-placed-stored
-assert(lost<.45*moved,
-  string.format('%.3f m3 outside the inspected tiles of %.3f (%.1f%%)',lost,moved,100*lost/moved))
-assert(filled<=moved+1e-6,'berms hold more than was pressed')
-local rut=at(0,0)
-assert(rut<-.15 and rut>-.9,'rut '..rut)
-assert(at(0,.5)>0 or at(0,-.5)>0,'no berm beside the rut')
--- Ein einzelner Abdruck verliert nichts: gedrueckt wird 1.28 cm, der
--- Wall daneben bekommt genau diese Menge (der Rest der Waelle liegt
--- ausserhalb der geprueften Kacheln).
-reset()
-local _,single=f.press(-1,0,0,0,0,0,.24,3800,0,dirty,5,true)
-local m1,p1,s1=volume()
-local net=m1-p1-s1
-assert(net<=0,
-  string.format('single press lost %.5f m3',net))
-assert(single>=m1-1e-6,
-  string.format('berm got %.5f of %.5f m3',single,m1))
-note=string.format('single press: %.5f m3 pressed, %.5f m3 in the berm',m1,single)
--- Ein tiefes Fahrwerk schneidet wie ein Pflug. Der Schnitt muss als Wall
--- am Rand ankommen, nicht im Boden verschwinden.
+local _,_,packed=volume()
+near(packed,expected)
+assert(at(0,0)<-.15 and at(0,0)>-.3 and at(0,.24)>0)
+for i=1,20 do
+  drive(-1,0,1,0,false)
+  drive(1,0,-1,0,false)
+end
+drive(-1,-1,1,1,false)
+drive(0,0,0,0,false)
+local m,p,s=volume()
+near(s,expected)
+assert(m>0 and p>0 and s>0)
+
+-- A fully buried underbody can compact the entire cut without a bank.
 reset()
 f.beginTransfer(1)
-local cut=f.push(-2,0,0,2,0,0,.4,.4,dirty,true,5)
-f.settle(cut,0)
-local cMoved,cPlaced=volume()
-assert(cMoved>0)
-assert(math.abs(cMoved-cut)<1e-6,string.format('%.4f cut vs %.4f in lattice',cut,cMoved))
-
--- Ohne Schwerkraft bleibt das alte Verhalten: ein Rad mit voller Last
--- drueckt so tief, wie es physikalisch kann, und der Rest geht in die
--- Raender des Pflug-Modells.
-reset()
-f.press(-2,0,0,2,0,0,.24,3800,0,dirty,5,false)
-local rMoved,rPlaced=volume()
-assert(rMoved>0)
--- Ohne Schwerkraft schaufelt auch ein reines Druecken die Seitenwaelle
--- auf, die vorher nur das Pflug-Modell kannte.
-assert(rPlaced>0,'no berms from a heavy press')
-f.reset()
-package.loaded['snowpack/surface'],package.loaded['snowpack/powder']=nil,nil
-return string.format('OK, %.3f m3 pressed, %.3f m3 pushed to the berms, rut %.0f cm, %s',moved,filled,math.abs(rut)*100,note)
+local buried=f.push(-2,0,0,2,0,0,.4,.4,dirty,true,5)
+f.settle(buried,0)
+local c,b,r=volume()
+assert(c>0) near(b,0) near(c,buried) near(r,buried)
+return string.format('Wheel passes: %.6f m3 cut, %.6f m3 piled, %.6f m3 compacted',m,p,s)
