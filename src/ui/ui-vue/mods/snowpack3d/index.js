@@ -1,6 +1,8 @@
 // Add independent controls to Snow Weather's existing settings panel.
 // The parent retains its own Vue component, presets and settings file.
 import { useBridge } from "@/bridge"
+import { h, render } from "vue"
+import { BngSwitch } from "@/common/components/base"
 
 const rowId = "snowpack3d-depth"
 const title = "Snow depth (3D)"
@@ -38,12 +40,13 @@ function attach(anchor, name, api) {
     item.title = tip
     const text = name.cloneNode(false)
     text.textContent = label
-    const input = document.createElement("input")
-    input.type = range ? "range" : "checkbox"
-    input.setAttribute("bng-nav-item", "")
-    input.setAttribute("aria-label", label)
-    input.disabled = true
+    const input = document.createElement(range ? "input" : "div")
+    const field = { item, input, text, label }
     if (range) {
+      input.type = "range"
+      input.setAttribute("bng-nav-item", "")
+      input.setAttribute("aria-label", label)
+      input.disabled = true
       item.classList.add("is-slider")
       input.min = "1"
       input.max = "60"
@@ -54,20 +57,36 @@ function attach(anchor, name, api) {
         text.textContent = label + " · " + input.value + " cm/min"
       })
       input.addEventListener("blur", () => { editing = false })
+      input.addEventListener("change", () => {
+        editing = false
+        const val = input.valueAsNumber
+        if (Number.isInteger(val) && val >= 1 && val <= 60) call('setOption("' + key + '",' + val + ')')
+      })
     } else {
-      input.style.cssText = "width:1.35em;height:1.35em;cursor:pointer;appearance:auto;accent-color:#ff6600"
+      // Reuse BeamNG's native switch, including its controller navigation.
+      // Keep the node intact during the periodic settings refresh.
+      let checked, disabled
+      function onChange(next) {
+        if (disabled || typeof next !== "boolean" || next === checked) return
+        field.update(next)
+        call('setOption("' + key + '",' + next + ')')
+      }
+      field.update = (next = checked, inactive = false) => {
+        if (checked === next && disabled === inactive) return
+        checked = next
+        disabled = inactive
+        render(h(BngSwitch, {
+          modelValue: checked, disabled, onChange,
+          role: "switch", "aria-checked": String(checked), "aria-label": label
+        }), input)
+      }
+      field.update(false, true)
     }
-    input.addEventListener("change", () => {
-      editing = false
-      const val = range ? input.valueAsNumber : input.checked
-      if (range && (!Number.isInteger(val) || val < 1 || val > 60)) return
-      call('setOption("' + key + '",' + val + ')')
-    })
     item.append(text, input)
     const previous = extra[extra.length - 1] || row
     previous.after(item)
     extra.push(item)
-    fields[key] = { item, input, text, label }
+    fields[key] = field
   }
 
   let editing = false
@@ -88,15 +107,17 @@ function attach(anchor, name, api) {
       slider.disabled = !Number.isFinite(cm)
       if (slider.disabled) {
         value.textContent = "–"
-        for (const f of Object.values(fields)) f.input.disabled = true
+        for (const f of Object.values(fields)) {
+          if (f.update) f.update(undefined, true)
+          else f.input.disabled = true
+        }
         return
       }
       slider.value = String(cm)
       display()
       if (typeof result === "number") return
       for (const key of ["ploughed", "ai", "growth"]) {
-        fields[key].input.disabled = false
-        fields[key].input.checked = result[key] === true
+        fields[key].update(result[key] === true)
       }
       const rate = fields.rate
       rate.item.style.display = result.growth ? "" : "none"
@@ -119,7 +140,10 @@ function attach(anchor, name, api) {
   slider.addEventListener("blur", () => { editing = false })
   const refresh = () => { if (!editing) call("getOptions()") }
   refresh()
-  return { row, refresh, remove() { for (const item of [row, ...extra]) item.remove() } }
+  return { row, refresh, remove() {
+    for (const f of Object.values(fields)) if (f.update) render(null, f.input)
+    for (const item of [row, ...extra]) item.remove()
+  } }
 }
 
 export function onLoad() {

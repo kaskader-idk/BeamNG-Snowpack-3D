@@ -350,10 +350,22 @@ local function buildPanel(set)
   local p,qty=part(),0
   local glass,nose=set.kind=='glass',set.kind=='nose'
   local limit=glass and 12 or nose and 34 or 26
+  local density=glass and 48 or 24
+  local requested,area=0,0
+  -- The glass has a separate wiper-line mask. On solid panels share a
+  -- limited budget by area so early triangles cannot crowd out later ones.
+  if not glass then
+    for _,t in ipairs(set) do requested=requested+math.ceil(t.area*density) end
+  end
   local function fract(x) return x-math.floor(x) end
   for i,t in ipairs(set) do
+    local count=math.ceil(t.area*density)
+    if requested>limit then
+      area=area+t.area
+      count=math.floor(limit*area/set.area+.5)-qty
+    end
     local tangent=vec3(1,0,0):projectToOriginPlane(t.n):normalized()
-    for j=1,math.ceil(t.area*(glass and 48 or 24)) do
+    for j=1,count do
       local seed=i*7.33+j*2.88
       local u,v=fract(seed*.732),fract(seed*.312)
       if u+v>1 then u,v=1-u,1-v end
