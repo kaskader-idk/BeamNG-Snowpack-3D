@@ -15,16 +15,26 @@ end
 M.smooth = smooth
 
 local tiles, count, clock, serial = {}, 0, 0, 0
+-- Every write that changes the surface sets this flag. The extension uses
+-- it to refresh the fine surface in the same frame, however low the FPS is.
+local touched = false
 local transfer, nominal
 local refs, ids, deltas = {}, {}, {}
 function M.reset()
   tiles, count, clock, serial = {}, 0, 0, 0
+  touched = false
   transfer,nominal,refs,ids,deltas=nil,nil,{},{},{}
 end
 function M.advance(dt, seconds)
   clock = clock + max(0, dt) / max(10, seconds)
 end
 function M.now() return clock end
+-- Read and clear the change flag in one step.
+function M.touched()
+  local value = touched
+  touched = false
+  return value
+end
 function M.count() return count end
 
 -- Also remove the border copies or returning to a half-evicted track would
@@ -95,6 +105,7 @@ local function write(t,p,z,value,change)
     refs[transfer],ids[transfer],deltas[transfer]=t,p,change
   end
   t.amount[p], t.z[p], t.at[p] = value,z,clock
+  touched = true
 end
 function M.settle(removed,placed)
   -- The banks carry up to 2.6 times their own volume in powder. The
