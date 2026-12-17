@@ -35,16 +35,26 @@ local function face(p,i,j,k)
   t[#t+1]={v=k-1,n=k-1,u=k-1}
 end
 
+-- Deterministic per-patch irregularity. The same deposit keeps its outline
+-- while the car moves; only its amount changes.
+local function wobble(seed,angle,k1,k2,phase)
+  return 1+k1*sin(3*angle+seed)+k2*sin(5*angle+.4*seed+phase)
+end
+
 -- Irregular, shallow patches with soft edges. Their bases taper into
 -- the part underneath. For rims, bend the patch around the wheel axis.
-local function patch(p,centre,normal,tangent,a,b,height,seed,r)
+-- `shape` lets a caller vary outline and rim height per deposit so a group
+-- of patches never repeats the same silhouette.
+local function patch(p,centre,normal,tangent,a,b,height,seed,r,shape)
   local side=normal:cross(tangent)
   local start=vertex(p,centre+normal*height,normal)
   local n=10
+  local k1,k2,phase=.18,.12,0
+  if shape then k1,k2,phase=shape.k1,shape.k2,shape.phase end
   for ring=1,2 do
     for i=0,n-1 do
       local angle=math.pi*2*i/n
-      local f=(ring==1 and .71 or 1)*(1+.18*sin(3*angle+seed)+.12*sin(5*angle+.4*seed))
+      local f=(ring==1 and .71 or 1)*wobble(seed,angle,k1,k2,phase)
       local x,y=f*a*cos(angle),f*b*sin(angle)
       local z=ring==1 and height*(.56+.25*sin(2*angle+seed)) or -height*.8
       local axis=tangent
@@ -85,32 +95,68 @@ local function upload(p)
   return o
 end
 
-local function build(s,wheel)
-  local phase,p = s.id*2.39996,part()
-  if wheel then
-    local out=vec3(0,1,0)
-    for i=0,10 do
-      local t=phase+i*2.4+.22*sin(i+phase)
-      local f=.82+.17*sin(2.34*i+phase)
-      local rim=i%3~=2
-      local r=rim and s.hub*(.79+.11*sin(t*3)) or s.hub+.60*(s.radius-s.hub)
-      local y=rim and s.hubWidth*.47 or s.width*.488
-      local width=rim and .194*s.hub or .21*(s.radius-s.hub)
-      patch(p,vec3(r*sin(t),y,r*cos(t)),out,vec3(cos(t),0,-sin(t)),
-        r*(.39+.22*sin(t*4.8))*f,width*f,.079*s.radius*f,t,r)
-    end
-  else
-    -- A single skirt follows the wheel arch. The smaller streaks overlap
-    -- and point down. Keep the whole deposit inboard of the tyre edge.
-    local axis,down=vec3(1,0,0),vec3(0,0,-1)
-    local f=min(1,s.width/.19)
-    patch(p,vec3(0,0,0),down,axis,s.width*.32,.065*f,.048*f,phase)
-    for i=-1,1 do
-      local k=(.78+.22*sin(phase+2.7*i))*f
-      patch(p,vec3(i*s.width*.175,.011*sin(i+phase),-.018*k),
-        down,axis,s.width*.14,.041*k,.048*k,i+phase)
-    end
+-- Per-wheel, per-frame pseudo random number. The seed mixes the wheel,
+-- the station age and the frame counter, so deposits differ between wheels
+-- and between passes but stay stable while a single mesh is being built.
+local rngState=0
+local function rnd()
+  rngState=(rngState*1103515245+12345)%2147483648
+  return rngState/2147483648
+end
+local function reseed(a,b,c)
+  rngState=(a*7919+b*104729+c*1299709+12345)%2147483648
+end
+
+-- A deposit on the rotating wheel: rims and sidewall only, sized from the
+-- real wheel geometry, scattered over the whole face instead of a ring of
+-- identical patches at one angle.
+local function wheelDeposit(p,s,phase,rimBias)
+  local out=vec3(0,1,0)
+  local count=14
+  for i=0,count-1 do
+    reseed(s.id,phase+i,math.floor(i*.7+phase))
+    local rim=rnd()<rimBias
+    local t=rnd()*math.pi*2
+    -- Spread over the face: rims across the disc, sidewall in a band just
+    -- inside the tread. Radius fraction keeps every patch on the wheel.
+    local rf=rim and math.sqrt(.10+.62*rnd()) or (.74+.20*rnd())
+    local radius=rim and s.hub*rf or s.hub+rf*(s.radius-s.hub)
+    local y=rim and s.hubWidth*.47*(rnd()*2-1) or s.width*.488*(.86+.14*rnd())
+    local f=.72+.28*rnd()
+    local width=rim and .17*s.hub*(.6+.7*rnd()) or .16*(s.radius-s.hub)*(.6+.7*rnd())
+    local height=(rim and .070 or .075)*s.radius*(.5+.9*rnd())*f
+    local shape={k1=.24*rnd()+.06,k2=.19*rnd()+.03,phase=rnd()*6.28}
+    patch(p,vec3(radius*sin(t),y,radius*cos(t)),out,vec3(cos(t),0,-sin(t)),
+      width*(.9+.5*rnd()),width*.62*f,height,t,radius,shape)
   end
+end
+
+-- A deposit on the body behind the wheel: one skirt at the arch plus a
+-- scatter of small streaks spread over the panel instead of three equal
+-- patches in a row.
+local function bodyDeposit(p,s,phase)
+  local axis,down=vec3(1,0,0),vec3(0,0,-1)
+  local f=min(1,s.width/.19)
+  reseed(s.id,math.floor((phase%97)*16),17)
+  local shape={k1=.10+.14*rnd(),k2=.06+.10*rnd(),phase=rnd()*6.28}
+  patch(p,vec3(0,0,0),down,axis,s.width*.34,.07*f,.05*f,phase,nil,shape)
+  local count=5
+  for i=1,count do
+    reseed(s.id,math.floor((phase%97)*16),i+31)
+    local k=(.62+.38*rnd())*f
+    local x=(rnd()*2-1)*s.width*.33
+    local y=(rnd()*2-1)*.010
+    patch(p,vec3(x,y,-.016*k*rnd()),down,axis,
+      s.width*(.07+.09*rnd()),.026+.020*rnd()*k,.034+.026*rnd()*k,i+phase,nil,
+      {k1=.2*rnd()+.04,k2=.16*rnd()+.02,phase=rnd()*6.28})
+  end
+end
+
+local function build(s,wheel,phase)
+  phase=phase or s.id*2.39996
+  local p=part()
+  if wheel then wheelDeposit(p,s,phase,.55)
+  else bodyDeposit(p,s,phase) end
   return upload(p)
 end
 
