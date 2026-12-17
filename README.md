@@ -1,10 +1,10 @@
-# Snowpack 3D
+# Snowpack 3D 1.5.0
 
 Verformbare Schneedecke für **BeamNG.drive 0.41**. Diese Erweiterung setzt **Snow Anywhere! 1.3.1 von duckstz** voraus. Sie enthält nur den eigenen Lua- und UI-Code. Die Originalmod, BeamNG-Dateien, Spielstände und Referenzbilder bleiben außerhalb des Repositorys.
 
 ## Losfahren
 
-1. Beide Archive `Snow_Anywhere_by_duckstz.zip` und `Snowpack_3D.zip` gepackt und jeweils nur einmal im Mods-Ordner aktivieren. Nach einem Austausch BeamNG neu starten.
+1. Die Grundmod `Snow_Anywhere_by_duckstz.zip` und die Erweiterung `Snowpack_3D.zip` im Mods-Ordner aktivieren. Heißt die Erweiterung bereits `betterSnow.zip`, diese Datei ersetzen. Nur eine Kopie der Erweiterung aktivieren. Beide Archive bleiben gepackt. Nach einem Austausch BeamNG neu starten.
 2. Im Freien Fahren über **Esc → Mods → Snow Weather** die Mod und **Snow** einschalten.
 3. **On the ground → Deep** und **Roads → Snow** auswählen. Für erste Reifenspuren eignen sich 15 cm, für den MD-Series Ram Plow 35–50 cm.
 4. Zum Test einer bereits geräumten Strecke direkt unter dem Höhenregler **Pre-ploughed roads** einschalten. Auf der Fahrbahn bleiben verdichtete Spuren und ein höherer Mittelstreifen. Am Rand liegen verformbare Wälle.
@@ -25,12 +25,13 @@ Die Erweiterung speichert die eigenen Optionen in `settings/snowpack3D.json` im 
 
 ## Was simuliert wird
 
-- Reifenkontakt, Radlast, Reifenbreite und Schlupf beeinflussen Rillen und Widerstand. Liegt ein Rad auf einer Feder und damit leichter auf als sonst, gräbt es nicht tiefer als der Schnee, in dem es steht: Der verdrängte Schnee wird als Wall an der Kante der Spur abgelegt, statt unter dem Reifen zu verschwinden; der Wall ist mindestens 12 cm hoch und beginnt direkt am Reifenrand. Auf trocken gemeldeten, aber sichtbar verschneiten Flächen korrigiert die Erweiterung nach Möglichkeit die Reifenhaftung. Bereits geänderte Reibwerte haben Vorrang.
+- Reifenkontakt, Radlast, Reifenbreite und Schlupf beeinflussen Rillen und Widerstand. Ein entlastetes Rad hinterlässt eine flachere Spur. Das Modell verteilt den abgetragenen Schnee auf die Welle vor dem Reifen, die beiden Seitenwälle und die verdichtete Spur. Die Last wird pro Rad und Fahrzeug gespeichert. Auf trocken gemeldeten, aber sichtbar verschneiten Flächen korrigiert die Erweiterung nach Möglichkeit die Reifenhaftung. Bereits geänderte Reibwerte haben Vorrang.
 - Bis zu 40 tiefe JBeam-Punkte bilden Schild, Schweller und Unterboden ab. Das bewegte Schild schiebt einen Teil des Schnees vor sich her und verteilt ihn nach außen. Der Rest verdichtet sich. Die Volumenbilanz ist eine Näherung, vor allem bei wechselnder Schneehöhe.
 - Für dynamische Objekte schätzt die Erweiterung die Auflagefläche und begrenzt die Stützkräfte. Die Karte behält ihre feste Kollisionsfläche. Die Tragwirkung hängt von Masse, Geometrie, Geschwindigkeit und verfügbaren Knoten ab. Statische Kartenobjekte bewegen sich nicht.
-- Tiefschnee und Spritzschnee können Front, Haube, untere Scheibenkante, Schweller und Räder bedecken. Die Ablagerungen folgen passenden JBeam-Gruppen und nehmen bei Fahrt und Schmelze ab. Eine durchgehende Oberfläche auf allen Fahrzeugmods lässt sich nicht garantieren.
-- Die feine Oberfläche folgt dem Auto mit einem Vorhalt in Fahrtrichtung (bis 8 m, abhängig von der Geschwindigkeit), damit die Spur auch bei 120 km/h und niedriger Bildrate nicht hinterherhängt. Ein Kontakt löst den Neuaufbau im selben Bild aus, höchstens eine Fläche pro Bild zusätzlich. Die grobe Umgebung und der weite Ring bleiben auf das Auto zentriert.
-- Die Oberfläche wird im Umkreis von etwa 190 m um das Auto und bei Bedarf an der freien Kamera aufgebaut. In der Ferne bleibt die winterliche Darstellung der Grundmod. Brücken, schmale Überhänge und Dachkanten werden über die Kartenkollision geschätzt. Auf Bäumen wird die vorhandene Schneeschicht von Blättern und Rinde angepasst. Einzelne Äste haben keine eigene Lastsimulation.
+- Tiefschnee und Spritzschnee können Front, Haube, untere Scheibenkante, Schweller und Räder bedecken. Die Ablagerungen folgen passenden JBeam-Gruppen. Das Muster an Felgen und Radkästen bleibt während der Fahrt stabil. Neigung, Bremsung, Fahrtwind und Schmelze beeinflussen den Übergang von der unteren Scheibenkante über die Haube zum Stoßfänger. Aufgeklappte oder zu weit entfernte Teile unterbrechen den Weg. Eine durchgehende Oberfläche auf allen Fahrzeugmods lässt sich nicht garantieren.
+- Bei schneller Fahrt lädt die Erweiterung Details in Fahrtrichtung vor. Der Zielpunkt liegt bis zu 8 m voraus. Die neun Flächen um das Fahrzeug behalten Vorrang. Frische Kontakte werden bevorzugt an die Grafik übergeben. Die letzte vollständige Oberfläche bleibt während des Austauschs noch zwei Bilder sichtbar. Bei geringer Bildrate kann eine neue Spur deshalb kurz verzögert erscheinen.
+- Die Oberfläche wird im Umkreis von etwa 190 m um das Auto und bei Bedarf an der freien Kamera aufgebaut. In der Ferne bleibt die winterliche Darstellung der Grundmod. Bei Höhensprüngen grenzt die Erweiterung die Kante über zusätzliche Kollisionsabfragen ein. Unter schmalen Überführungen kann weniger Schnee liegen. Geländer, schmale Vordächer und übereinanderliegende Straßen können von der sichtbaren Kontur abweichen.
+- Schneehöhe, Niederschlag, Wind und Tauwetter bestimmen den Belag auf Laub und Rinde. Bei Sättigung kann sich an einem Baum in Kameranähe eine kleine Schneewolke lösen. Die Position wird aus den Abmessungen des Baums geschätzt. Einzelne Äste haben keine eigene Lastsimulation.
 
 ## Leistung und Fehlersuche
 
@@ -46,7 +47,7 @@ snowpackLayer.setDrag(1)
 dump(snowpackLayer.status())
 ```
 
-Der erste Befehl reduziert die Reichweite, der zweite stellt die Voreinstellung wieder her. Die beiden nächsten Befehle schalten den zusätzlichen Rollwiderstand aus und wieder ein. Die Diagnose zeigt unter anderem Schneehöhe, aktive Flächen und Kontaktmeldungen. Zum Entfernen bei geschlossenem Spiel nur `Snowpack_3D.zip` aus dem Mods-Ordner nehmen.
+Der erste Befehl reduziert die Reichweite, der zweite stellt die Voreinstellung wieder her. Die beiden nächsten Befehle schalten den zusätzlichen Rollwiderstand aus und wieder ein. Die Diagnose zeigt unter anderem Schneehöhe, aktive Flächen und Kontaktmeldungen. `panels` enthält den Belag und die Weitergabe zwischen Fahrzeugteilen. `canopy` zeigt den Baumbelag und die Zahl der Schneeabwürfe. Zum Entfernen bei geschlossenem Spiel nur das Archiv der Erweiterung (`Snowpack_3D.zip` oder `betterSnow.zip`) aus dem Mods-Ordner nehmen.
 
 ## Bauen und prüfen
 
@@ -58,10 +59,10 @@ PowerShell 7 im Projektordner verwenden. Der Build benötigt keine Spielinstalla
 ./tools/Test.ps1 -Game 'D:/SteamLibrary/steamapps/common/BeamNG.drive'
 ```
 
-Die Tests verwenden LuaJIT und für den Menütest Node.js. Die Pfade können über `-LuaJit`, alternativ `-LuaLibrary` für eine lokale LuaJIT-DLL, und `-Node` gesetzt werden. Der vollständige Lauf liest die Vektorbibliothek und das serienmäßige MD-Series-Schild aus der lokalen Installation. Er startet das Spiel nicht. Die drei eigenständigen Lua-Tests funktionieren ohne die Spieldaten.
+Die Tests verwenden LuaJIT und für den Menütest Node.js. Die Pfade können über `-LuaJit`, alternativ `-LuaLibrary` für eine lokale LuaJIT-DLL, und `-Node` gesetzt werden. Der vollständige Lauf liest die Vektorbibliothek und das serienmäßige MD-Series-Schild aus der lokalen Installation. Er startet das Spiel nicht. Die acht eigenständigen Lua-Tests funktionieren ohne Spieldaten. Alternativ sucht `sh tools/lua5.1-test.sh` nach LuaJIT oder Lua 5.1. Mit gesetztem `BEAMNG_HOME` führt es auch die Tests mit der Vektorbibliothek aus. Die konkrete Seriengeometrie des Pflugs und das Menü prüft der PowerShell-Lauf.
 
 ## Entwicklung
 
 [Geplant](https://github.com/kaskader-idk/BeamNG-Snowpack-3D/issues?q=is%3Aissue%20label%3ATodo) · [In Arbeit oder noch zu prüfen](https://github.com/kaskader-idk/BeamNG-Snowpack-3D/issues?q=is%3Aissue%20label%3AOpen) · [Erledigt](https://github.com/kaskader-idk/BeamNG-Snowpack-3D/issues?q=is%3Aissue%20label%3ADone)
 
-Der Tag `v1.3.0` enthält den gesicherten Ausgangsstand. Für neue Aufgaben ein Issue mit **Todo** anlegen. Beim Arbeitsbeginn **Open** setzen und die Prüfschritte ergänzen. Nach erfolgreicher Abnahme das Issue mit **Done** schließen.
+Der Tag `v1.3.0` enthält den gesicherten Ausgangsstand. In `v1.5.0` sind die Arbeiten aus `abacus/all-fixes` und `Astra` zusammengeführt. Für neue Aufgaben ein Issue mit **Todo** anlegen. Beim Arbeitsbeginn **Open** setzen und die Prüfschritte ergänzen. Nach erfolgreicher Abnahme das Issue mit **Done** schließen.

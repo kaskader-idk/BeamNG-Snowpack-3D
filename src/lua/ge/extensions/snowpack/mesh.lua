@@ -5,6 +5,7 @@ local field = require('snowpack/field')
 local surface = require('snowpack/surface')
 local roads = require('snowpack/roads')
 local edges = require('snowpack/edges')
+local contour = require('snowpack/contour')
 local distant = require('snowpack/distant')
 local farLive,viewRange=0,190
 local stage,drop
@@ -22,12 +23,8 @@ local uploadDelay = 2
 local triangles=0
 local priorX,priorY,still
 local depth, builds, live, material, hiddenFrames = 0, 0, 0, MAT, 0
--- Window lead in metres along the direction of travel. The fine window is
--- laid out around this point instead of the car's own position.
-local leadX,leadY,leadAge,leadDirX,leadDirY = nil, nil, 0, 1, 0
--- Last accepted window centre and its lead, for the hysteresis guard.
-local anchorX,anchorY,anchorLeadX,anchorLeadY = nil, nil, nil, nil
-local urgent = 0
+local carX,carY
+local leadX,leadY=0,0
 local allocations = {}
 
 local function makeMaterial(name,color)
@@ -61,8 +58,8 @@ function M.reset(release)
   surface.resetCanopy()
   triangles=0
   priorX,priorY,still=nil,nil,0
-  leadX,leadY,leadAge,urgent=nil,nil,0,0
-  anchorX,anchorY,anchorLeadX,anchorLeadY=nil,nil,nil,nil
+  carX,carY=nil,nil
+  leadX,leadY=0,0
   farLive=0
   deleteObject(GROUP)
   hiddenFrames = 0
@@ -93,6 +90,7 @@ local function hide(value)
   distant.mask(mask,value)
 end
 function M.beforeCollision()
+  if surface.hideCanopy then surface.hideCanopy() end
   if live+farLive > 0 or next(pending) then
     hide(true)
     hiddenFrames = 2
@@ -124,12 +122,12 @@ function M.confirm(x,y,h)
   end
 end
 
-function M.start(metres, road, metresRange)
+function M.start(metres, road, range)
   M.reset(false)
   surface.prepare(road)
   ensureMaterial()
   depth = metres
-  viewRange=metresRange or 190
+  viewRange=range or 190
   distant.start(depth,material,stage,drop,viewRange)
   group = createObject('SimGroup')
   group:registerObject(GROUP)
@@ -190,9 +188,14 @@ local function sample(t, px, py, pz)
       powder[index] = mask * depth
     end
   end
-  misses = surface.repair(base,powder,cells,coarse,step,t.x,t.y,depth,dirt)
+  local broken
+  misses,broken = surface.repair(base,powder,cells,coarse,step,t.x,t.y,depth,dirt)
   surface.scatter(base,powder,coarse,step,t.x,t.y,depth)
-  t.shiftX,t.shiftY=edges.round(base,powder,cells,coarse,step,t.x,t.y)
+  if broken then surface.soften(base,powder,coarse,step) end
+  t.contour=broken and contour.sample(base,cells,coarse,step,t.x,t.y)
+  t.eaves=contour.roof(roof,coarse,step,t.x,t.y,edges.prune)
+  t.shiftX,t.shiftY=nil,nil
+  if broken and not t.contour then t.shiftX,t.shiftY=edges.round(base,powder,cells,coarse,step,t.x,t.y) end
   t.dirt,t.roof,t.sampleDepth=road and dirt or nil,roof,depth
   t.base, t.powder, t.cells = base, powder, cells
   local U,V=t.U or {},t.V or {}
@@ -325,7 +328,9 @@ local function stitch(pool,n)
 end
 
 local function geometry(t, history, low)
-  local n = history and (low and fine/2 or fine) or coarse
+  -- The 20-cell grid straddles the 8-cell static grid. Keep whole
+  -- subdivisions where a partial cell must meet a cut exactly.
+  local n = history and (low and not (t.contour or t.eaves) and fine/2 or fine) or coarse
   local pool = scratch(n)
   local part, corners, visible, good, base = pool.part, pool.corner, pool.visible, pool.valid, pool.base
   part.material = material
@@ -360,7 +365,8 @@ local function geometry(t, history, low)
   end
   for i = #faces, nf+1, -1 do faces[i] = nil end
   if nf > 0 then
-    return edges.finish(pool,n,step,t.dirt and pool.stain,t.roof and pool.upper,depth)
+    edges.finish(pool,n,step,t.dirt and pool.stain,t.roof and pool.upper,depth)
+    return contour.finish(pool,t,coarse,depth,history)
   end
 end
 
@@ -430,21 +436,16 @@ local function locate(x, current)
   return floor(q)
 end
 
--- A frame rate independent lead. The window has to be laid out ahead of
--- the car, because a stamp only exists after its tile has been built. At
--- 120 km/h and 15 FPS the car covers 2.2 m between two frames; without a
--- lead the new rut is always one tile late. The cap keeps the extra
--- sampling work small and the ramp avoids a jump when a drive starts.
-local function lead(x,y,dt,fast)
-  local speed = dt and dt > 0 and sqrt(((x-(priorX or x))^2+(y-(priorY or y))^2)) or 0
-  if speed > 0.004 then
-    leadDirX,leadDirY = (x-(priorX or x))/speed, (y-(priorY or y))/speed
-  end
-  leadAge = speed > 0.004 and 0 or min(1, leadAge + (dt or 0))
-  local fade = fast and 0.35 or 1
-  local amount = min(8, 0.45*speed) * (1 - field.smooth(leadAge)) * fade
-  leadX, leadY = x + leadDirX*amount, y + leadDirY*amount
-  return leadX, leadY
+-- Preload about a quarter second of travel. Smooth the offset in metres
+-- so a change in frame rate, braking or reversing does not jerk the grid.
+-- Only the window moves ahead. Stamps always use measured contact points.
+local function lead(dx,dy,dt)
+  if not dt or dt<=0 then return end
+  local distance=sqrt(dx*dx+dy*dy)
+  local scale=distance>.004 and min(.24/dt,8/distance) or 0
+  local blend=1-math.exp(-dt/.1)
+  leadX=leadX+(dx*scale-leadX)*blend
+  leadY=leadY+(dy*scale-leadY)*blend
 end
 
 local function retire(t)
@@ -521,22 +522,15 @@ local function updateRemote(px,py,pz)
   return true
 end
 
-local function move(px,py,pz,fx,fy)
-  fx,fy=fx or px,fy or py
-  local nx,ny=locate(px,centreX),locate(py,centreY)
-  -- Do not let a small change in the lead rebuild the window. Accept a new
-  -- centre only once the lead has moved most of a tile away from the one
-  -- the current window was laid out for.
-  if nx~=centreX or ny~=centreY then
-    if centreX and anchorX==nx and anchorY==ny and anchorLeadX and
-        (px-anchorLeadX)^2+(py-anchorLeadY)^2 < 0.55*0.55*size*size then
-      nx,ny=centreX,centreY
-    else
-      anchorX,anchorY,anchorLeadX,anchorLeadY=nx,ny,px,py
-    end
-  end
-  local cx,cy=nx,ny
-  if centreX==cx and centreY==cy then return end
+local function move(px,py,pz)
+  local x,y=locate(px,carX),locate(py,carY)
+  -- Keep the 3x3 core on the car, inside the 7x7 patch. With the distant
+  -- grid disabled the outside strip fades out, so reserve that strip too.
+  local shift=radius-(viewRange==0 and 2 or 1)
+  local cx=max(x-shift,min(x+shift,locate(px+leadX,centreX)))
+  local cy=max(y-shift,min(y+shift,locate(py+leadY,centreY)))
+  if centreX==cx and centreY==cy and carX==x and carY==y then return end
+  carX,carY=x,y
   centreX,centreY=cx,cy
   local limit=min(120,viewRange*.62)
   for _,t in pairs(tracks) do
@@ -557,7 +551,7 @@ local function move(px,py,pz,fx,fy)
         tracks[k],trackCount=nil,trackCount-1
       end
       local edge=viewRange==0 and max(abs(dx),abs(dy))==radius
-      local near=abs(dx)<=1 and abs(dy)<=1
+      local near=abs(tx-carX)<=1 and abs(ty-carY)<=1
       if not t then
         t={tx=tx,ty=ty,x=tx*size,y=ty*size,k=k,edge=edge}
         sample(t,px,py,pz)
@@ -567,7 +561,7 @@ local function move(px,py,pz,fx,fy)
         stage(t,data)
         -- The far grid cannot resolve the preploughed lanes. Cut it
         -- away under the whole road tile, not only after the first tyre.
-        if (h or t.dirt) and data then
+        if (h or t.dirt or t.contour) and data then
           distant.track(tx,ty,true)
           t.cut,t.dirty=true,h~=nil
         end
@@ -595,7 +589,7 @@ local function refresh(t,px,py,pz)
   local data=geometry(t,history,low)
   if data or not t.retry then
     stage(t,data)
-    local cut=data and (history or t.dirt) and true or false
+    local cut=data and (history or t.dirt or t.contour) and true or false
     if cut~=t.cut and (cut or t.cut) then distant.track(t.tx,t.ty,cut) end
     t.cut=cut
     t.refine=low and t.near and history and frame+6 or nil
@@ -606,24 +600,22 @@ end
 
 function M.update(px,py,pz,dirty,dt,sim)
   if not group then return end
-  if field.touched() then urgent=urgent+1 end
   if hiddenFrames>0 then
     hiddenFrames=hiddenFrames-1
     if hiddenFrames>0 then return end
     hide(false)
   end
   frame=frame+1
-  surface.updateCanopy(depth,dt)
-  local movement=priorX and (px-priorX)^2+(py-priorY)^2 or 0
+  surface.updateCanopy(depth,dt,sim)
+  local dx,dy=px-(priorX or px),py-(priorY or py)
+  local movement=dx*dx+dy*dy
   local fast=movement>.45^2
   still=movement<.006^2 and min(5,still+1) or 0
   priorX,priorY=px,py
   slow=((dt or 0)>.024 or fast) and 14 or max(0,slow-1)
   publish()
-  local lx,ly = lead(px,py,dt,fast)
-  -- Background detail and the far grid stay centred on the car. Only the
-  -- fine window follows the lead, so the lead costs no extra far blocks.
-  move(lx,ly,pz,px,py)
+  lead(dx,dy,dt)
+  move(px,py,pz)
   for k in pairs(dirty) do
     local t=tiles[k]
     if t then t.dirty,t.stamped=true,true
@@ -631,7 +623,7 @@ function M.update(px,py,pz,dirty,dt,sim)
     dirty[k]=nil
   end
   local now=field.now()
-  local best,waiting=0,0
+  local best,budget=0,slow>0 and 5 or 3
   for _,t in pairs(tiles) do
     if (t.revisit and now>=t.revisit) or (t.retry and frame>=t.retry)
         or (t.refine and frame>=t.refine) then t.dirty=true end
@@ -639,42 +631,22 @@ function M.update(px,py,pz,dirty,dt,sim)
       t.wait=(t.wait or 0)+1
       local d2=(t.x+size*.5-px)^2+(t.y+size*.5-py)^2
       t.priority=d2-(t.stamped and 90 or 0)-t.wait*6
-      if not t.due then waiting=waiting+1 end
     end
   end
-  -- Always process tyre and blade stamps before doing any background work.
-  for i=1,min(waiting,slow>0 and 5 or 3) do
+  -- A fresh stamp can use the rotating buffer while the previous revision
+  -- is uploading. Count these builds against the normal budget and allow
+  -- at most one extra for a contact at the car. A newly sampled tile already
+  -- includes this frame's history, so never submit it twice in one frame.
+  for i=1,budget+1 do
     local nextTile
     for _,t in pairs(tiles) do
-      if t.dirty and not t.due and (not nextTile or t.priority<nextTile.priority) then nextTile=t end
+      if t.dirty and (i<=budget or (t.stamped and t.near)) and
+          (not t.due or (t.stamped and not t.blank and not t.follow and t.due<frame+uploadDelay)) and
+          (not nextTile or t.priority<nextTile.priority) then nextTile=t end
     end
     if not nextTile then break end
     refresh(nextTile,px,py,pz)
     best=best+1
-  end
-  -- Contact, blade and body changes ask for the fine surface in the same
-  -- frame. The loop above already lifted the stamped tiles to the front of
-  -- the queue; one more upload here makes the cut appear in the current
-  -- frame even at 10 FPS, so a fast car never drags its rut behind it.
-  if urgent>0 and best>0 then
-    local follow
-    for _,t in pairs(tiles) do
-      if t.due and t.mesh and not t.blank and not t.follow and t.stamped and
-          (not follow or t.priority<follow.priority) then follow=t end
-    end
-    if follow then refresh(follow,px,py,pz) best=best+1 end
-    urgent=0
-  end
-  -- A single extra upload on slow frames is reserved for the nearest
-  -- blocked contact. Do not double the work for the whole grid.
-  if (dt or 0)>.04 and best<4 then
-    local follow
-    for _,t in pairs(tiles) do
-      if t.due and t.mesh and not t.blank and not t.follow and t.near and
-          t.stamped and not t.retry and field.lookup(t.k) and
-          (not follow or t.priority<follow.priority) then follow=t end
-    end
-    if follow then refresh(follow,px,py,pz) best=best+1 end
   end
   -- At most one background trail build. Keep periodic capacity for
   -- expired tracks even with a continuous stream of traffic.
@@ -692,9 +664,7 @@ function M.update(px,py,pz,dirty,dt,sim)
       end
     end
   end
-  -- Without any lead point (a stationary or teleporting car) the far grid
-  -- simply follows the car itself.
-  distant.update(fx or px,fy or py,pz,centreX,centreY,frame,best>=3 or slow>0)
+  distant.update(px,py,pz,carX,carY,frame,best>=3 or slow>0)
 end
 
 function M.stats()

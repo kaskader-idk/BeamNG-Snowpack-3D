@@ -7,6 +7,7 @@ local stations, group, hidden, count, failed = {}, nil, 0, 0, false
 local cfg
 
 local coats, sprayClock = nil,0
+local lastVelocity,inertia
 local waveZ,waveAge,waveGain=-math.huge,1,0
 local function part()
   return {verts={}, normals={}, uvs={}, faces={},
@@ -95,16 +96,15 @@ local function upload(p)
   return o
 end
 
--- Per-wheel, per-frame pseudo random number. The seed mixes the wheel,
--- the station age and the frame counter, so deposits differ between wheels
--- and between passes but stay stable while a single mesh is being built.
+-- Local, reproducible sequence per attachment. All integer products stay
+-- within double precision. Rebuilding the same wheel preserves its pattern.
 local rngState=0
 local function rnd()
-  rngState=(rngState*1103515245+12345)%2147483648
-  return rngState/2147483648
+  rngState=(rngState*48271)%2147483647
+  return rngState/2147483647
 end
 local function reseed(a,b,c)
-  rngState=(a*7919+b*104729+c*1299709+12345)%2147483648
+  rngState=1+math.floor(a*7919+b*104729+c*1299709+12345)%2147483646
 end
 
 -- A deposit on the rotating wheel: rims and sidewall only, sized from the
@@ -121,7 +121,8 @@ local function wheelDeposit(p,s,phase,rimBias)
     -- inside the tread. Radius fraction keeps every patch on the wheel.
     local rf=rim and math.sqrt(.10+.62*rnd()) or (.74+.20*rnd())
     local radius=rim and s.hub*rf or s.hub+rf*(s.radius-s.hub)
-    local y=rim and s.hubWidth*.47*(rnd()*2-1) or s.width*.488*(.86+.14*rnd())
+    -- Keep rim patches on the exposed side of the wheel.
+    local y=(rim and s.hubWidth*.47 or s.width*.488)*(.86+.14*rnd())
     local f=.72+.28*rnd()
     local width=rim and .17*s.hub*(.6+.7*rnd()) or .16*(s.radius-s.hub)*(.6+.7*rnd())
     local height=(rim and .070 or .075)*s.radius*(.5+.9*rnd())*f
@@ -269,6 +270,17 @@ local function identify(t)
     end
   end
 end
+-- The two interfaces are in rest coordinates. Require overlapping
+-- widths and a short gap to a lower panel, never a jump across a cabin.
+local function link(from,to)
+  if not (from and to) then return end
+  local overlap=min(from.right,to.right)-max(from.left,to.left)
+  if overlap<.18 or abs(from.front-to.back)>.48 or from.bottom-to.top>.52
+      or to.bottom>from.bottom+.025 then return end
+  from.target=to
+  from.gap=vec3(0,to.back-from.front,min(-.015,to.top-from.bottom))
+  from.flight=.08+sqrt(-2*from.gap.z/9.81)
+end
 local function panels(vd,s)
   local sets={}
   if not (vd.nodes and vd.triangles) then return sets end
@@ -298,20 +310,39 @@ local function panels(vd,s)
           or (kind=='hood' and n.z>.68 and centre.y<front+1.65)) then
           local set=sets[kind]
           if not set then
-            set={kind=kind,anchor=tri.id1,base=p,amount=0,
+            set={kind=kind,anchor=tri.id1,base=p,amount=0,shift=0,falling=0,
               axis=kind=='glass' and vec3(0,-.7,.7) or kind=='hood' and vec3(0,0,1) or vec3(0,-1,0),
-              bottom=math.huge}
+              bottom=math.huge,top=-math.huge,front=math.huge,back=-math.huge,
+              left=math.huge,right=-math.huge,area=0,normal=vec3(),
+              skin=kind=='nose' and .072 or kind=='hood' and .043 or .026}
             sets[kind]=set
           end
           set[#set+1]={a=p,b=q,c=r,area=area,n=n}
+          set.area=set.area+area
+          set.normal=set.normal+n*area
           set.bottom=min(set.bottom,p.z,q.z,r.z)
-          if not set.other or (q-set.base):squaredLength()>set.range then
-            set.other,set.delta,set.range=tri.id2,q-set.base,(q-set.base):squaredLength()
+          set.top=max(set.top,p.z,q.z,r.z)
+          set.front=min(set.front,p.y,q.y,r.y)
+          set.back=max(set.back,p.y,q.y,r.y)
+          set.left=min(set.left,p.x,q.x,r.x)
+          set.right=max(set.right,p.x,q.x,r.x)
+          -- A third anchor detects a hinge turning around the first two.
+          local arm=(r-set.base):cross(q-set.base):squaredLength()
+          if arm>(set.arm or 0) then
+            set.arm,set.third,set.across=arm,tri.id3,r-set.base
+            set.other,set.delta=tri.id2,q-set.base
           end
         end
       end
     end
   end
+  for kind,set in pairs(sets) do
+    -- Only a small strip of the glass is allowed to hold snow.
+    set.capacity=set.skin*(kind=='glass' and min(set.area,.075*(set.right-set.left)) or set.area)
+    set.down=vec3(0,-set.normal.z,set.normal.y):normalized()
+  end
+  link(sets.glass,sets.hood)
+  link(sets.hood,sets.nose)
   return sets
 end
 
@@ -319,21 +350,35 @@ local function buildPanel(set)
   local p,qty=part(),0
   local glass,nose=set.kind=='glass',set.kind=='nose'
   local limit=glass and 12 or nose and 34 or 26
+  local density=glass and 48 or 24
+  local requested,area=0,0
+  -- The glass has a separate wiper-line mask. On solid panels share a
+  -- limited budget by area so early triangles cannot crowd out later ones.
+  if not glass then
+    for _,t in ipairs(set) do requested=requested+math.ceil(t.area*density) end
+  end
   local function fract(x) return x-math.floor(x) end
   for i,t in ipairs(set) do
+    local count=math.ceil(t.area*density)
+    if requested>limit then
+      area=area+t.area
+      count=math.floor(limit*area/set.area+.5)-qty
+    end
     local tangent=vec3(1,0,0):projectToOriginPlane(t.n):normalized()
-    for j=1,math.ceil(t.area*(glass and 48 or 24)) do
+    for j=1,count do
       local seed=i*7.33+j*2.88
       local u,v=fract(seed*.732),fract(seed*.312)
       if u+v>1 then u,v=1-u,1-v end
       local pt=t.a+(t.b-t.a)*u+(t.c-t.a)*v
       -- Leave the sight line open. No deposits above the wiper line.
       if not glass or pt.z-set.bottom<.075 then
-        local k=.68+.3*sin(seed*2.73)
+        reseed(i,j,limit)
+        local k=.37+.63*rnd()
         local a=(glass and .085 or nose and .24 or .15)*k
-        local b=(glass and .035 or .102)*k
-        local height=(glass and .026 or nose and .072 or .043)*k
-        patch(p,pt-set.base,t.n,tangent,a,b,height,seed)
+        local b=(glass and .035 or .102)*k*(.66+.48*rnd())
+        local height=set.skin*(.45+.55*k)
+        patch(p,pt-set.base,t.n,tangent,a,b,height,seed,nil,
+          {k1=.06+.22*rnd(),k2=.04+.16*rnd(),phase=6.28*rnd()})
         qty=qty+1
       end
       if qty>=limit then break end
@@ -344,33 +389,98 @@ local function buildPanel(set)
   return upload(p)
 end
 
-local function updatePanels(v,pos,near,canBuild,orient,speed,dt,c,storm,top,plunge)
+local function anchorPanel(set,v,orient)
+  local root=vec3(v:getNodePosition(set.anchor))
+  if root:squaredLength()>400 then return end
+  local delta=vec3(v:getNodePosition(set.other))-root
+  if (delta-orient*set.delta):squaredLength()>.14^2 then return end
+  local across=vec3(v:getNodePosition(set.third))-root
+  if (across-orient*set.across):squaredLength()>.14^2 then return end
+  return root
+end
+
+-- A film flows toward the leading edge. Once it crosses the lip it
+-- drains into the lower panel over a short free-fall time. Both reservoirs
+-- use the same volume scale. Excess or unsupported snow falls off the car.
+local function slide(set,force,gravity,dt,wet,wind)
+  if not set or not set.root or dt<=0 then return end
+  local glass=set.kind=='glass'
+  local grip=(glass and 4.5 or 1.35)*(1-.55*wet)
+  local drive=max(0,force:dot(set.down)-grip-wind)
+  local mobile=max(0,set.amount-.17*(1-wet))
+  local leaving=mobile*(1-math.exp(-.32*drive*dt))
+  set.shift=min(glass and .028 or .083,set.shift+leaving*.26)
+  set.amount=set.amount-leaving
+  local target=set.target
+  if not target or not target.root or target.empty or gravity:dot(set.gap)<-.03 then
+    set.falling=0
+    return
+  end
+  local arrived=set.falling*(1-math.exp(-dt/set.flight))
+  set.falling=set.falling-arrived+leaving*set.capacity
+  if arrived>0 then
+    local amount=target.amount+arrived/target.capacity
+    target.shift=target.shift*target.amount/amount
+    target.amount=min(1,amount)
+  end
+end
+
+local function updatePanels(v,pos,near,canBuild,orient,velocity,speed,dt,c,storm,top,plunge)
+  if not next(coats) then return end
+  if not c.bodySnow then
+    lastVelocity,inertia=nil,nil
+    for _,set in pairs(coats) do
+      set.amount,set.shift,set.falling=0,0,0
+      show(set,false)
+    end
+    return
+  end
+  if not orient then orient=quatFromDir(-vec3(v:getDirectionVector()),vec3(v:getDirectionVectorUp())) end
+  if not inertia then inertia=vec3() end
+  if dt>0 then
+    -- Smooth braking impulses over simulation time. Reject teleports.
+    local a=lastVelocity and (lastVelocity-velocity)/dt or vec3()
+    if a:squaredLength()>45^2 then a=vec3() end
+    inertia=inertia+(a-inertia)*(1-math.exp(-dt*12))
+    lastVelocity=velocity
+  end
+  local melt=c.bodyMelt~=false and (c.bodyMeltSpeed or 1) or 0
   for kind,set in pairs(coats) do
-    local skin=kind=='nose' and .072 or kind=='hood' and .043 or .026
+    set.root=anchorPanel(set,v,orient)
     local buried=min(1,max(0,(top-set.bottom+.04)*5))
-    if waveAge<.16 and waveGain>0 then
-      local bottom=pos.z+v:getNodePosition(set.anchor).z+set.bottom-set.base.z
+    if set.root and waveAge<.16 and waveGain>0 then
+      local bottom=pos.z+set.root.z+set.bottom-set.base.z
       buried=max(buried,min(1,max(0,(waveZ-bottom+.04)*5)))
     end
     local impact=kind=='nose' and plunge or plunge*buried
-    local gain=.018*storm+.13*impact
-    local shed=.000045*speed*speed+(c.bodyMelt~=false and .002*(c.bodyMeltSpeed or 1) or 0)
+    local gain=(.018*storm+.13*impact)*(c.bodyBuildSpeed or 1)
+    local shed=.000045*speed*speed+.002*melt
     if speed>15 and kind~='nose' then shed=shed*1.6 end
-    set.amount=c.bodySnow and min(1,max(0,set.amount+dt*(gain*(c.bodyBuildSpeed or 1)-shed))) or 0
-    if not near or set.empty or set.amount<.08 then
+    if set.root then
+      set.amount=min(1,max(0,set.amount+dt*(gain-shed)))
+      set.shift=set.amount>0 and set.shift*math.exp(-dt*gain) or 0
+    else
+      set.amount,set.shift,set.falling=0,0,0
+    end
+  end
+  if coats.hood or coats.glass then
+    local inverse=orient:inversed()
+    local gravity=inverse*vec3(0,0,-9.81)
+    local force=gravity+inverse*inertia
+    local wet=min(1,max(0,melt*.55))
+    local wind=.0015*max(0,-(inverse*velocity).y)^2
+    -- Lower surfaces first, so a packet cannot cross two edges in one frame.
+    slide(coats.hood,force,gravity,dt,wet,wind)
+    slide(coats.glass,force,gravity,dt,wet,wind)
+  end
+  for _,set in pairs(coats) do
+    if not near or not set.root or set.empty or set.amount<.08 then
       show(set,false)
     elseif set.obj or canBuild then
       if not set.obj then set.obj,canBuild=buildPanel(set),false end
       if set.obj then
-        if not orient then orient=quatFromDir(-vec3(v:getDirectionVector()),vec3(v:getDirectionVectorUp())) end
-        local root=vec3(v:getNodePosition(set.anchor))
-        local delta=vec3(v:getNodePosition(set.other))-root
-        if (delta-orient*set.delta):squaredLength()>.14^2 or root:squaredLength()>400 then show(set,false)
-        else
-          -- A soft lip slips forward down the bonnet as the snow sheds.
-          local slide=kind=='hood' and vec3(0,-.045*(1-set.amount),0) or vec3()
-          move(set,pos+root+orient*(slide-set.axis*(skin*(.78-set.amount))),orient)
-        end
+        local offset=set.down*set.shift-set.axis*(set.skin*(.78-set.amount))
+        move(set,pos+set.root+orient*offset,orient)
       end
     end
   end
@@ -420,7 +530,8 @@ local function tick(v,dt)
   local velocity=vec3(v:getVelocity())
   local speed = min(90,velocity:length())
   local pos = vec3(v:getPosition())
-  local near = hidden==0 and (not getCameraPosition or (vec3(getCameraPosition())-pos):squaredLength()<55^2)
+  local camera=core_camera and core_camera.getPosition or getCameraPosition
+  local near = hidden==0 and (not camera or (vec3(camera())-pos):squaredLength()<55^2)
   local orient,vd,canBuild = nil,nil,true
   local top,plunge=-math.huge,waveAge<.16 and waveGain or 0
   waveAge=waveAge+dt
@@ -486,11 +597,12 @@ local function tick(v,dt)
   if coats then
     -- Sheltered and dry contacts should not accumulate a fresh layer.
     if top==-math.huge then storm=0 end
-    updatePanels(v,pos,near,canBuild,orient,speed,dt,c,storm,top,plunge)
+    updatePanels(v,pos,near,canBuild,orient,velocity,speed,dt,c,storm,top,plunge)
   end
 end
 
 function M.reset()
+  lastVelocity,inertia=nil,nil
   coats,sprayClock=nil,0
   waveZ,waveAge,waveGain=-math.huge,1,0
   stations,group,hidden,count,failed = {},nil,0,0,false
@@ -518,4 +630,13 @@ function M.update(v,dt)
 end
 
 function M.count() return count end
+-- Diagnostics only. A missing key indicates an unsupported panel.
+function M.status()
+  local panels={}
+  for kind,set in pairs(coats or {}) do
+    panels[kind]={amount=set.amount,shift=set.shift,flow=set.falling,
+      to=set.target and set.target.kind,attached=set.root~=nil and not set.empty}
+  end
+  return panels
+end
 return M

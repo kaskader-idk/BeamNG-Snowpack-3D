@@ -1,6 +1,6 @@
 -- Kopf eines Testlaufs ohne BeamNG-Installation (vec3, quat, Engine-Attrappen).
 package.path="src/lua/ge/extensions/?.lua;"..package.path
-local abs,max,min=math.abs,math.max,math.min
+local abs,min=math.abs,math.min
 local function makeVec(x,y,z)
   -- Engine-attrappe: vec3(v) mit einem Vektor-Objekt liefert dessen Kopie.
   if type(x)=='table' then return makeVec(x.x,x.y,x.z) end
@@ -17,7 +17,12 @@ function quatFromDir(d,up)
     mul=function(self,o) return makeVec(o.x,o.y,o.z) end}
 end
 quat={mul=function(a,b) return b end}
-local objects,world,builds={}, {}, 0
+local objects,world,frame={}, {}, 0
+local field=require('snowpack/field')
+local size,spacing=field.size,field.step*2
+local function key(x,y)
+  return field.key(math.floor(x/spacing+.5),math.floor(y/spacing+.5))
+end
 function createObject(kind)
   local o={children={},fields={}}
   function o:registerObject(name)
@@ -34,20 +39,29 @@ function createObject(kind)
     for c in pairs(self.children) do c:delete() end
   end
   function o:createMesh(data)
+    -- Copy coordinates before the renderer reuses its scratch arrays.
+    -- Ignore distant blocks, whose sides span eight local tiles.
+    local v=data[1][1].verts
+    if abs(v[#v].x-v[1].x-size)>.001 then return end
+    self.left,self.right,self.bottom,self.top=v[1].x,v[#v].x,v[1].y,v[#v].y
+    self.built,self.marks=frame,{}
+    for _,q in ipairs(v) do
+      if q.z>0 and q.z<.09 then self.marks[key(q.x,q.y)]=true end
+    end
     world[self]=true
-    builds=builds+1
-    self.due=2
   end
   return o
 end
 scenetree={findObject=function(n) return objects[n] end,findClassObjects=function(k)
   if k=='Material' then return {'tree','road'} else return {} end end,MissionGroup=createObject('group')}
--- Ebene Fläche auf z=0, sonst dasselbe Verhalten wie im Spiel.
+-- Ebene FlÃ¤che auf z=0, sonst dasselbe Verhalten wie im Spiel.
 function castRayStatic(pt,d,len)
   if d.z<0 and pt.z>=0 then return min(pt.z/ -d.z,len) end
   return len
 end
-local v={getID=function() return 7 end,getPosition=function()return makeVec(0,0,0.5) end,queueLuaCommand=function()end,getVelocity=function() local t=makeVec(0,0,0) function t:length() return 0 end return t end}
+local p,velocity=makeVec(0,0,.5),makeVec()
+local v={getID=function() return 7 end,getPosition=function()return p end,
+  queueLuaCommand=function()end,getVelocity=function()return velocity end}
 be={getPlayerVehicle=function()return v end,getObjectByID=function()return v end}
 FS={fileExists=function()return true end}
 snowWeather_core={}
@@ -58,79 +72,75 @@ package.loaded['snowWeather/util']={safeCall=pcall}
 function setExtensionUnloadMode()end
 function log(level,tag,msg) if level=='E' then error(msg) end end
 function getCameraPosition() return nil end
--- Nachlauf der feinen Schneedecke bei schneller Fahrt und niedriger Bildrate.
--- Misst, wie viele Meter hinter dem Auto die feinen Fliesen enden, und wie
--- viele Bilder eine frische Spur braucht, bis sie als Mesh vorliegt.
 function vec3(x,y,z) return makeVec(x,y,z) end
 local layer=require("snowpackLayer")
-local field=require('snowpack/field')
-local mesh=require('snowpack/mesh')
-p=makeVec(0,0,0.5)
-local v={getID=function() return 7 end,getPosition=function()return p end,queueLuaCommand=function()end,
-  getVelocity=function() return makeVec(0,0,0) end}
-be={getPlayerVehicle=function()return v end,getObjectByID=function()return v end}
-frame=0
-size=field.size
-local function step()
+local function tick(dt)
   frame=frame+1
-  layer.onPreRender(1/15,1/15)
+  layer.onPreRender(dt,dt)
   local s=layer.status()
   assert(s.active and not s.failed,'layer stopped')
   return s
 end
-layer.onExtensionLoaded()
-for i=1,30 do step() end
--- Feines Fenster (7x7 Fliesen um die Mitte) endet bei (mitte+3,5)*size.
--- Dieselbe Rasterlogik wie mesh.move: Mitte plus Hysterese.
-local centre
-local function locate(x)
-  local q=x/size
-  if centre and math.abs(q-centre-0.5)<0.58 then return centre end
-  return math.floor(q)
+
+-- Check actual wheel marks both at submission and after the simulated
+-- two-frame upload. Neither untouched tiles nor background work can pass.
+local function marked(x,y,age)
+  local k=key(x,y)
+  for o in pairs(world) do
+    if not o.hidden and frame-o.built==age and o.marks[k] then return true end
+  end
+  return false
 end
--- Raster wie in mesh.move: Mitte nur verschieben, wenn die Lage nicht
--- mehr im Hysteresebereich liegt.
-local function rear(x)
-  local nx=locate(x)
-  if nx~=centre then centre=nx end
-  -- Die feinen Fliesen reichen bis zur Mitte +2,5 Fliesen, gemessen vom
-  -- Auto aus; der Vorhalt schiebt diese Kante nach vorn.
-  return ((centre+0.5)+2.5)*size-x
+
+local function ahead(dir)
+  -- Follow only contiguous, uploaded tiles from the car to the front.
+  local tiles={}
+  for o in pairs(world) do
+    if not o.hidden and frame-o.built>=2 and o.bottom<.8 and o.top>.8 then
+      tiles[math.floor(o.left/size+.5)]=dir>0 and o.right or o.left
+    end
+  end
+  local i=math.floor(p.x/size)
+  assert(tiles[i],'no snow under car')
+  while tiles[i+dir] do i=i+dir end
+  return dir*(tiles[i]-p.x)
 end
-local speed,frames=33.3,60
-local worst,late=0,0
-for i=1,frames do
-  p.x=i*speed/15
-  -- Zwei Radkontakte pro Bild, wie sie snowpackWheels liefert.
-  local y=p.y
-  layer.receive(7,{1,p.x-1.5,y-1.4,p.z-0.5,0.235,3900,0,2,p.x-1.5,y-1.4,p.z-0.5,0.235,3900,0})
-  step()
-  -- Abstand vom Auto bis zur hinteren Kante des feinen Fensters.
-  local gap=rear(p.x)
-  worst=worst==0 and gap or math.min(worst,gap)
-  if gap<1.5 then late=late+1 end
+
+local function drive(fps,dir)
+  local dt=1/fps
+  p.x,velocity.x=0,0
+  layer.onExtensionLoaded()
+  for i=1,16 do tick(dt) end
+  velocity.x=dir*120/3.6
+  local minimum,contacts=math.huge,{}
+  local frames=2*fps
+  for i=1,frames+2 do
+    if i<=frames then
+      p.x=i*velocity.x*dt
+      local wheel=p.x-dir*1.6
+      layer.receive(7,{1,wheel,-.8,0,.235,3900,0,2,wheel,.8,0,.235,3900,0})
+      contacts[i]=wheel
+    else
+      velocity.x=0
+    end
+    local s=tick(dt)
+    assert(s.coreReady==9,'missing core tile at frame '..frame)
+    assert(s.presses==min(i,frames)*2,'wheel contact lost at frame '..frame)
+    for _,y in ipairs({-.8,.8}) do
+      if contacts[i] then assert(marked(contacts[i],y,0),'no new wheel cut at frame '..frame) end
+      if i>2 then assert(marked(contacts[i-2],y,2),'missing uploaded cut at frame '..frame) end
+    end
+    if i*dt>.5 then minimum=min(minimum,ahead(dir)) end
+  end
+  -- With no lead the front edge falls back to ~5 m at 15 FPS.
+  assert(minimum>(fps==15 and 10 or 13),'insufficient front coverage '..minimum)
+  for i=1,fps do tick(dt) end
+  assert(ahead(dir)<4.2*size,'window did not return to car after braking')
+  layer.onExtensionUnloaded()
+  assert(not next(world),'mesh survived unload')
+  return minimum
 end
-print(string.format('120 km/h bei 15 FPS: mindestens %.1f m Schneedecke voraus, %d von %d Bildern unter 1,5 m',
-  worst,late,frames))
-assert(worst>1.5,'Schneedecke hängt hinter dem Auto: '..worst)
-local s=layer.status()
-assert((layer.status().builds or 0)>0,"kein Mesh gebaut")
-assert(s.coreReady==9,'feine Fliesen fehlen: '..tostring(s.coreReady))
-assert(s.active and not s.failed,'Schicht gestoppt')
-print(string.format('gebaut: %d Meshes, %d feine Fliesen um das Auto, %d Stempel',
-  s.builds,s.coreReady,s.presses))
--- Vorher (ohne Vorhalt) lagen es nur 0,6 m bis 6,9 m; mit Vorhalt bleibt
--- immer mindestens eine Fliese Luft zwischen Auto und Fensterrand.
--- Zweite Messung: wie schnell erscheint ein Abdruck am selben Fleck?
--- Die feine Fliese muss nach dem Stempel in diesem Bild schon neu gebaut
--- sein, nicht erst zwei bis drei Bilder später.
-local function trackBuilds()
-  return layer.status().builds
-end
-local before=trackBuilds()
-layer.receive(7,{1,p.x-1.5,p.y-1.4,p.z-0.5,0.235,3900,0,2,p.x-1.5,p.y-1.4,p.z-0.5,0.235,3900,0})
-step()
-local after=trackBuilds()
-print(string.format('Stempel und Neuaufbau im selben Bild: %s (%d Meshes)',after>before and 'ja' or 'nein',after-before))
-assert(after>before,'Spur erscheint erst in einem späteren Bild')
-layer.onExtensionUnloaded()
+
+local forward=drive(15,1)
+local reverse=drive(60,-1)
+return string.format('PASS 120 km/h, min visible ahead %.1f m at 15 FPS, %.1f m reversed at 60 FPS, same-frame wheel uploads',forward,reverse)

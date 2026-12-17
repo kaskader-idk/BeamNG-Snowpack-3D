@@ -16,7 +16,9 @@ try {
         & "$PSScriptRoot/Read-Plow.ps1"
     }
     $files = Get-ChildItem -LiteralPath tests -File -Filter '*.lua' | Sort-Object Name
-    if ($Standalone) { $files = $files | Where-Object Name -In 'terrain14.lua','displacement.lua','test-field.lua' }
+    if ($Standalone) {
+        $files = $files | Where-Object Name -In 'terrain14.lua','displacement.lua','test-field.lua','banks.lua','contour.lua','trees.lua','lag.lua','noloss.lua'
+    }
     foreach ($case in $files) {
         Write-Host $case.Name
         # A separate Lua VM per test keeps all engine globals isolated.

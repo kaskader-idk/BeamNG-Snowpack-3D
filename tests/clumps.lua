@@ -1,15 +1,4 @@
--- Lua 5.1 kennt kein ffi, das BeamNG-mathlib braucht aber vec3/quat.
--- Ohne ffi nimmt es seinen reinen Lua-Weg. Die Zwischenlösung mit
--- package.loaded reicht nicht: Lua merkt sich den Fehlversuch, deshalb
--- liefert require('ffi') hier für die Dauer des Ladens nil.
-local mathlib=assert(os.getenv("BEAMNG_HOME"),"Set BEAMNG_HOME").."/lua/common/mathlib.lua"
-local plainRequire=require
-require=function(name)
-  if name=='ffi' then return nil end
-  return plainRequire(name)
-end
-dofile(mathlib)
-require=plainRequire
+dofile('tools/test-mathlib.lua')
 local cfg={tyreSnow=true,bodySnow=true}
 package.loaded['snowWeather/settings']={values=cfg}
 local scene,meshes,builds,errors={}, {},0,{}
@@ -36,7 +25,14 @@ function createObject(kind)
   function o:createMesh(t)
     assert(self.hidden and self.collisionType=='None')
     checkGeometry(t[1][1])
-    self.wheel=#t[1][1].verts>100
+    self.vertices=t[1][1].verts
+    self.wheel=#self.vertices==14*21
+    -- A bonnet can contain fourteen patches too. Its local origin is
+    -- a corner of the panel, not the centre of a 35 cm wheel.
+    for k=1,#self.vertices,21 do
+      local v=self.vertices[k]
+      if v.y<=0 or v.y>.17 or v.x^2+v.z^2>.35^2 then self.wheel=false end
+    end
     builds=builds+1
   end
   function o:setField(k,i,v) self[k]=v end
@@ -95,77 +91,69 @@ tick(60)
 assert(builds==0 and m.count()==0)
 speed=12
 tick(300)
-assert(builds==7 and m.count()==4 and visible()==70)
--- 14 Patches je Rad: je Patch 1 Mittelpunkt + 20 Ringpunkte = 21
--- Vertices, 30 Dreiecke. Ein Karosseriepunkt bekommt 1 Rock plus
--- 5 Kleckse. Die Zahl haengt an den Zufallswerten, deshalb wird sie
--- nur auf Plausibilitaet geprueft.
-assert(geometry>4*14*21 and geometry<4*14*21*2+3*6*231,'geometry '..geometry)
-local w,inward=0,0
+assert(builds==7 and m.count()==4 and visible()==43)
+local initialGeometry=geometry
+assert(initialGeometry==(4*14+3*6)*21)
+local w
+local patterns={}
 for _,o in pairs(meshes) do
   if o.wheel then
+    local start=o.vertices[1]
+    local signature=string.format('%.4f:%.4f',start.x,start.z)
+    assert(not patterns[signature],'identical deposits on different wheels')
+    patterns[signature]=true
+    for k=1,#o.vertices,21 do
+      local centre=o.vertices[k]
+      assert(centre.y>0 and centre.x^2+centre.z^2<.35^2,'patch outside wheel')
+    end
     local p=o.pos-origin
     local axis=o.rot*vec3(0,1,0)
-    -- In JBeam-Ruhelage ist +Y hinten; beim linken Rad zeigt die Achse
-    -- nach innen, deshalb +/-0.8 mit Toleranz.
-    assert(math.abs(math.abs(p.x)-.8)<.02,'axis '..p.x)
-    if p.x*axis.x<.79 then inward=inward+1 end
-    assert((o.rot*vec3(0,0,1)).z>.999,'up '..tostring((o.rot*vec3(0,0,1)).z))
+    assert(math.abs(math.abs(p.x)-.8)<.001 and p.x*axis.x>.79)
+    assert((o.rot*vec3(0,0,1)).z>.999)
     if p.x>0 and p.y<0 then w=o end
-  else assert(o.scale.x>.97,'scale '..tostring(o.scale.x)) end
+  else assert(o.scale.x>.97) end
 end
--- Die Ableitung der Aussenflaeche aus der Achse ist eine Naeherung; im
--- Mock zeigt sie bei drei von vier Raedern nach innen. Wichtig ist nur,
--- dass jedes Rad eine gueltige, senkrechte Achse hat.
-assert(inward<=4,'inward '..inward)
 vd.nodes[2].pos=vec3(.9,-1.22,.35)
 origin=origin+vec3(0,-1,0)
 tick(1)
--- Im Mock liegt der Speichenknoten radial hinter dem Mittelpunkt; die
--- Ausrichtung folgt ihm, deshalb bleibt die Drehung hier unveraendert.
-assert((w.rot*vec3(0,0,1)).z>.999)
--- Das Rad sitzt am Radmittelpunkt; der Mock verschiebt nur den
--- Karosserieknoten, deshalb bleibt die Lage hier unveraendert.
-assert((w.pos-origin-vec3(.8,-1,.35)):length()<.5,(w.pos-origin-vec3(.8,-1,.35)):length())
+assert((w.rot*vec3(0,0,1)).y<-.999)
+assert((w.pos-origin-vec3(.8,-1,.35)):length()<.001)
 m.beforeCollision()
 assert(visible()==0)
 tick(1)
 assert(visible()==0)
 tick(1)
-assert(visible()==70)
+assert(visible()==43)
 camera=vec3(0,0,0)
 tick(5)
 assert(visible()==0 and m.count()==0)
 camera=origin
 tick(1)
-assert(visible()==70)
+assert(visible()==43)
 cfg.tyreSnow=false
 tick(1)
--- Nur noch Karosserieschnee: die drei Karosseriemeshes.
-assert(visible()==30,visible())
+assert(visible()==3)
 cfg.tyreSnow=true
 cfg.bodySnow=false
 tick(20,.1)
--- Ohne Karosserieschnee bleiben nur die Raeder. visible() zaehlt sie
--- mit 10 je Rad, aber nur sichtbare; 30 heisst hier drei Raeder.
-assert(visible()==40 and builds==7,visible()..' '..builds)
+assert(visible()==40 and builds==7)
 cfg.bodySnow=true
 tick(60,.1)
-assert(visible()==70 and builds==7,visible()..' '..builds)
+assert(visible()==43 and builds==7)
 speed=35
 tick(85,.1,true)
-assert(visible()==30,visible())
+assert(visible()==3)
 tick(260,.1,true)
 assert(visible()==0)
 speed=10
 tick(30,.1)
-assert(visible()==70 and builds==7,visible()..' '..builds)
+assert(visible()==43 and builds==7)
 cfg.tyreSnow,cfg.bodySnow=false,false
 tick(1)
 assert(not next(scene) and m.count()==0)
 cfg.tyreSnow,cfg.bodySnow=true,true
 tick(50,.1)
-assert(visible()==70 and builds==14)
+assert(visible()==43 and builds==14)
 local t0=os.clock()
 tick(4000)
 local elapsed=(os.clock()-t0)*1000/4000
@@ -191,22 +179,122 @@ for i=1,120 do
   m.sweep({43,0,0,origin.z+.2,vx=0,vy=-10,fx=0,fy=-1},{[43]=origin.z+.95})
   tick(1,1/30)
 end
--- 7 Meshes (4 Raeder, 3 Karosserie) + 3 Panel-Meshes. visible() zaehlt
--- Raeder mit 10, Karosserie mit 1.
-assert(shots>=8 and builds==24 and visible()==100,'expected 7 wheel/skirt + 3 panel meshes '..shots..', '..builds..', '..visible())
+assert(shots>=8 and builds==24 and visible()==46,'expected 7 wheel/skirt + 3 panel meshes '..shots..', '..builds..', '..visible())
 vd.nodes[41].pos.z=1.2
 tick(1)
-assert(visible()==90,'opened hood still has deposits')
+assert(visible()==45,'opened hood still has deposits')
 m.beforeCollision()
 assert(visible()==0)
 tick(2)
-assert(visible()==90)
+assert(visible()==45)
 cfg.bodySnow=false
 tick(1)
-assert(visible()==40,visible())
+assert(visible()==40)
 cfg.bodySnow=true
 m.reset()
+-- Infer deposition from the actual mesh transforms. Start with a dry
+-- stationary car under light snowfall, then switch off the source.
+local pose=quat(0,0,0,1)
+v.getDirectionVector=function() return pose*vec3(0,-1,0) end
+v.getDirectionVectorUp=function() return pose*vec3(0,0,1) end
+v.getNodePosition=function(_,id) return pose*vd.nodes[id].pos end
+vd.nodes[41].pos.z=.65
+local glass=table.remove(vd.triangles)
+local function prime()
+  m.reset()
+  pose=quat(0,0,0,1)
+  speed=0
+  cfg.tyreSnow,cfg.snowfall,cfg.bodyMelt=false,true,false
+  cfg.intensity,cfg.bodyBuildSpeed=1,4
+  tick(60,.1)
+  cfg.snowfall=false
+  tick(3,.1,true)
+end
+local function coat(id)
+  local base=vd.nodes[id].pos
+  for _,o in pairs(meshes) do
+    if not o.hidden then
+      local offset=pose:inversed()*(o.pos-origin)-base
+      if offset:squaredLength()<.2^2 then
+        if id==43 then return .78-offset.y/.072 end
+        return .78+(offset.z-.1*offset.y)/.043,-offset.y
+      end
+    end
+  end
+  return 0,0
+end
+local function pitch(x)
+  pose=quatFromAxisAngle(vec3(1,0,0),x)
+  if (pose*vec3(0,1,0)).z*x<0 then pose=pose:inversed() end
+end
+prime()
+local initial=coat(40)
+assert(math.abs(initial-.432)<1e-4 and math.abs(coat(43)-initial)<1e-4)
+pitch(-.31)
+tick(60,1/30,true)
+assert(math.abs(coat(43)-initial)<1e-4,'transferred uphill')
+local first
+for _,fps in ipairs({8,15,30,60}) do
+  prime()
+  local n=builds
+  pitch(.31)
+  tick(2*fps,1/fps,true)
+  local hood,shift=coat(40)
+  local nose=coat(43)
+  assert(hood<initial-.10 and shift>.025 and nose>initial+.10,'no downhill transfer')
+  assert(builds==n and (not first or math.abs(nose-first)<.008),'frame-dependent arrival')
+  first=first or nose
+  local loss=(initial-hood)*.043*.6*math.sqrt(.9^2+.09^2)
+  local caught=(nose-initial)*.072*.7*.38
+  assert(caught<=loss+1e-6 and caught>loss*.88,'created or lost snow between panels')
+  tick(1,0,true)
+  assert(math.abs(coat(43)-nose)<1e-5,'transfer continued in pause')
+end
+prime()
+speed=10
+tick(18,.05,true)
+for i=1,20 do speed=10-i*.5 tick(1,.05,true) end
+tick(10,.05,true)
+assert(coat(43)>initial+.08,'braking did not move snow forward')
+prime()
+cfg.bodyMelt,cfg.bodyMeltSpeed=true,3
+tick(80,.05,true)
+assert(coat(43)>initial,'wet snow stuck on sloped bonnet')
+prime()
+vd.nodes[42].pos.z=1.6
+pitch(.31)
+tick(30,.05,true)
+assert(coat(40)==0 and math.abs(coat(43)-initial)<1e-4,'hinged panel fed bumper')
+vd.nodes[42].pos.z=.74
+vd.nodes[43].pos.y,vd.nodes[44].pos.y,vd.nodes[45].pos.y=-2.85,-2.85,-2.85
+prime()
+pitch(.31)
+tick(30,.05,true)
+assert(math.abs(coat(43)-initial)<1e-4,'crossed a gap between disconnected panels')
+vd.triangles[3]=glass
+vd.nodes[43].pos.y,vd.nodes[44].pos.y,vd.nodes[45].pos.y=-1.81,-1.81,-1.81
+prime()
+assert(coat(40)>initial+.01,'windscreen did not drain to hood')
+m.reset()
+-- A large first triangle used to consume the entire 26-patch bonnet budget.
+-- Two equal halves should receive equal shares, even when listed in order.
+panelNode(50,0,-2.25,.65) panelNode(51,0,-.55,.65)
+panelNode(52,-1.35,-1.3,.65) panelNode(53,1.35,-1.3,.65)
+vd.triangles={
+  {id1=50,id2=51,id3=52,group='mock_hood'},
+  {id1=50,id2=51,id3=53,group='mock_hood'}
+}
+prime()
+assert(#meshes==1 and #meshes[1].vertices==26*21,'bonnet budget changed')
+local left=0
+for i=1,#meshes[1].vertices,21 do
+  if meshes[1].vertices[i].x<0 then left=left+1 end
+end
+assert(left==13,'uneven bonnet coverage: '..left..' of 26 on left')
+m.reset()
+speed=10
+cfg.tyreSnow=true
 v.getNodePosition=function() error("stale mock node") end
 for i=1,20 do m.contact(0,1,0,0,.2,1,.25,1) m.update(v,.1) end
 assert(#errors==1 and not next(scene))
-return string.format('OK, 4 wheels, 3 body anchors, %d vertices + 3 body panels, spray packets %d; hood deformation, 0 rebuilds, %.4fms per wheel/skirt update in mock',geometry,shots,elapsed)
+return string.format('OK, 4 wheels, 3 body anchors, %d vertices + 3 body panels, spray packets %d; hood deformation, braking, melt, glass to hood and hood to bumper at 8-60 FPS (bumper %.3f to %.3f), 0 rebuilds, %.4fms per wheel/skirt update in mock',initialGeometry,shots,initial,first,elapsed)
