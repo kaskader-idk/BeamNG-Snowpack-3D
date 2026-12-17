@@ -35,7 +35,22 @@ end
 -- along a diagonal eave. Round both towards the actual boundary, then
 -- taper its exposed upper lip. Never displace a shared tile border or
 -- the moving mask between a track and its background.
-function M.round(base,p,cells,n,step)
+local ray,dir
+local function wallOffset(x,y,z,dx,dy,step,push,count)
+  local norm=math.sqrt(dx*dx+dy*dy)
+  if norm==0 then return push end
+  if not ray then ray,dir=vec3(),vec3() end
+  ray:set(x,y,z+.13)
+  dir:set(dx/norm,dy/norm,0)
+  local reach=step*1.52
+  local hit=castRayStatic(ray,dir,reach)
+  if not hit or hit<=0 or hit>=reach then return push end
+  -- Keep the four corners convex even if only one ray finds a wall.
+  -- A straight edge has a direction magnitude of two grid units.
+  local cap=count==1 and .18 or .36
+  return max(push,min(step*cap,(hit+.055)/norm))
+end
+function M.round(base,p,cells,n,step,x0,y0)
   local xoff,yoff
   for y=1,n-1 do
     for x=1,n-1 do
@@ -48,7 +63,11 @@ function M.round(base,p,cells,n,step)
         local count=a+b+u+v
         local push=step*(count==1 and -.09 or count==2 and .19 or .4)
         if not xoff then xoff,yoff={},{} end
-        xoff[k],yoff[k]=(a+u-b-v)*push,(a+b-u-v)*push
+        local dx,dy=a+u-b-v,a+b-u-v
+        if x0 and step<=.81 and count<3 and p[k]>.005 then
+          push=wallOffset(x0+x*step,y0+y*step,z,dx,dy,step,push,count)
+        end
+        xoff[k],yoff[k]=dx*push,dy*push
         local lower=min(base[k-1] or -math.huge,base[k+1] or -math.huge,
           base[k-n-1] or -math.huge,base[k+n+1] or -math.huge)
         if z-lower>.65*step then p[k]=p[k]*(count==1 and .18 or .3) end

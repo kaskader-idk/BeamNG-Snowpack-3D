@@ -79,7 +79,7 @@ local function sample(t,n,pz)
   end
   surface.repair(base,powder,cells,n,step,t.x,t.y,depth,dirt)
   surface.scatter(base,powder,n,step,t.x,t.y,depth)
-  t.shiftX,t.shiftY=edges.round(base,powder,cells,n,step)
+  t.shiftX,t.shiftY=edges.round(base,powder,cells,n,step,t.x,t.y)
   t.dirt,t.roof,t.sampleDepth=dirt,roof,depth
   t.base,t.powder,t.cells,t.n,t.lastZ=base,powder,cells,n,pz
 end

@@ -172,6 +172,23 @@ local function across(x,y,dx,dy,a,b,offA,offB,current,step)
 end
 
 local changes={}
+-- One side of a bridge rail drops to the river. A two-sided interpolation
+-- will fail there. Test for real deck immediately below the rail instead.
+-- Limit the extra ray to a raised edge near a lower, matching pavement.
+local function underRail(x,y,h,l,r,s,u,step)
+  local lo=min(l or math.huge,r or math.huge,s or math.huge,u or math.huge)
+  if h-lo<.65*step then return end
+  local deck=-math.huge
+  local gap=max(.38,.64*step)
+  if l and h-l>gap then deck=l end
+  if r and h-r>gap then deck=max(deck,r) end
+  if s and h-s>gap then deck=max(deck,s) end
+  if u and h-u>gap then deck=max(deck,u) end
+  if h-deck>1.65 or wet(x,y,deck) then return end
+  local tol=min(.23,.05+step*.23)
+  local z=height(x,y,deck,tol)
+  if z and abs(z-deck)<tol then return z end
+end
 -- Try a longer chord for a two- or three-sample stem or gap. The rim
 -- needs to match on both sides. Don't project over an open ledge.
 local function chord(base,k,offset,i,n,x,y,dx,dy,h,step)
@@ -219,6 +236,7 @@ function M.repair(base,powder,cells,n,step,x0,y0,depth,dirt)
         if not a and not b and step<=.81 then
           a=chord(base,k,1,i,n,x,y,step,0,h,step)
           b=chord(base,k,stride,j,n,x,y,0,step,h,step)
+          if h and not a and not b then a=underRail(x,y,h,l,r,s,u,step) end
         end
         if a and b then
           if abs(a-b)<step*0.5 then changes[k]=(a+b)*0.5 end

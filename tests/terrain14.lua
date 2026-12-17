@@ -91,6 +91,18 @@ for _,kind in ipairs({'tree','pit','missing'}) do
     end
   end
 end
+-- A bridge has real deck underneath its railing, then a drop into water.
+-- No valid sample may be extrapolated beyond that deck.
+do
+  ground=function(x,y) if x<=.01 then return .02*y end return -2 end
+  roof=function(x,y) if abs(x)<.01 then return .95+.02*y end end
+  local h,_,cells=sample(-1.6,-1.6,.4,8,.35)
+  for j=0,7 do
+    assert(close(h[j*9+5],.02*(-1.6+.4*j)))
+    assert(cells[j*8+4] and not cells[j*8+5])
+  end
+  roof=sky
+end
 ground=function(x,y) return x+y>0.15 and 2 or 0 end
 local b,p,c=sample(-1.6,-1.6,.4,8,.5)
 local dx,dy=edges.round(b,p,c,8,.4)
@@ -101,6 +113,36 @@ for k,v in pairs(dx) do
   if b[k]>1 and p[k]<.45 then edgesMoved=edgesMoved+1 end
 end
 assert(edgesMoved>2)
+-- Exercise all possible neighbours of one valid centre cell. Any
+-- combination of its four corners can have a wall or an open edge.
+do
+  local cast=castRayStatic
+  local base,powder={},{}
+  for k=1,16 do base[k],powder[k]=0,.2 end
+  local function bit(m,k) return math.floor(m/2^k)%2==1 end
+  local function area(x,y,a,b,c)
+    return (x[b]-x[a])*(y[c]-y[a])-(y[b]-y[a])*(x[c]-x[a])
+  end
+  for mask=0,511 do
+    if bit(mask,4) then
+      local cells={}
+      for i=1,9 do cells[i]=bit(mask,i-1) end
+      for walls=0,15 do
+        castRayStatic=function(o,d,len)
+          assert(d.z==0)
+          return bit(walls,math.floor((o.x-1+2*(o.y-1))/.4+.5)) and .6 or len
+        end
+        local dx,dy=edges.round(base,powder,cells,3,.4,.6,.6)
+        local x,y={},{}
+        for i,k in ipairs({6,7,11,10}) do
+          x[i],y[i]=.4*((k-1)%4)+(dx and dx[k] or 0),.4*math.floor((k-1)/4)+(dy and dy[k] or 0)
+        end
+        for j=1,4 do assert(area(x,y,j,j%4+1,(j+1)%4+1)>0,'inverted snow edge') end
+      end
+    end
+  end
+  castRayStatic=cast
+end
 -- The 0.8 m West Coast background grid samples a diagonal eave as
 -- point-connected squares. Test both a primary ledge and an extra deck.
 do

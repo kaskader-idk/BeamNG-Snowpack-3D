@@ -184,7 +184,7 @@ local function sample(t, px, py, pz)
   end
   misses = surface.repair(base,powder,cells,coarse,step,t.x,t.y,depth,dirt)
   surface.scatter(base,powder,coarse,step,t.x,t.y,depth)
-  t.shiftX,t.shiftY=edges.round(base,powder,cells,coarse,step)
+  t.shiftX,t.shiftY=edges.round(base,powder,cells,coarse,step,t.x,t.y)
   t.dirt,t.roof,t.sampleDepth=road and dirt or nil,roof,depth
   t.base, t.powder, t.cells = base, powder, cells
   local U,V=t.U or {},t.V or {}
