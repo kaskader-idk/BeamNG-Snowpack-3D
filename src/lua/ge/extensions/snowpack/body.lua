@@ -4,12 +4,23 @@ local powder = require('snowpack/powder')
 local surface = require('snowpack/surface')
 local M = {}
 local abs, min, max, sqrt = math.abs, math.min, math.max, math.sqrt
-local paths, count = {}, 0
+local vehicles, count = {}, 0
 
-function M.reset()
-  paths, count = {}, 0
+function M.reset(id)
+  if id==nil then vehicles,count={},0
+  elseif vehicles[id] then
+    count=count-vehicles[id].pushes
+    vehicles[id]=nil
+  end
 end
 function M.count() return count end
+-- Cumulative loose volume in cubic metres, per actor. Compacted snow
+-- remains in the banks and under the contact patch at increased density.
+function M.balance(id)
+  local v = vehicles[id or false]
+  if not v then return 0,0,0,0 end
+  return v.removed,v.placed,v.removed-v.placed,v.front
+end
 
 local function finite(n)
   return type(n)=='number' and n > -1e7 and n < 1e7
@@ -21,8 +32,8 @@ local function clearance(x,y,z,depth)
   local h, mask = surface.contact(x,y,z,depth)
   if not h or h > z+0.08 or not mask or mask <= 0 then return end
   local thickness = depth * mask * powder.factor(x,y)
-  if thickness < 0.004 or z-h > thickness * 1.4 then return end
-  return h, min(0.96, 1 - max(0,z-h)/thickness)
+  if thickness < 0.004 or z-h > thickness + max(.05, min(.55,thickness*1.6)) then return end
+  return h, min(0.96, 1 - max(0,z-h)/thickness), thickness
 end
 
 local function bySide(a,b) return a.side < b.side end
@@ -36,10 +47,10 @@ local function fillEdge(p,q,dirty,span,blade,sill)
   local a,b,c,d = p.a,p.b,q.a,q.b
   local width,offset = abs(q.side-p.side),abs(p.along-q.along)
   if sill then width,offset=offset,width end
-  if width > (blade and 5 or sill and 3.2 or 1.61)
+  if width > (blade and 5 or sill and 3.5 or 2.85)
       or (not blade and width<.24)
       or abs(b.h-d.h)>.7 or abs(a.h-c.h)>.7
-      or offset > (blade and 2.4 or .45) then return 0 end
+      or offset > (blade and 2.4 or .7) then return 0 end
   local n = min(22,math.ceil(sqrt((b.x-d.x)^2+(b.y-d.y)^2)/.23))
   local moved = 0
   for i=1,n-1 do
@@ -47,12 +58,35 @@ local function fillEdge(p,q,dirty,span,blade,sill)
     moved = moved + field.push(
       lerp(a.x,c.x,t),lerp(a.y,c.y,t),lerp(a.h,c.h,t),
       lerp(b.x,d.x,t),lerp(b.y,d.y,t),lerp(b.h,d.h,t),
-      lerp(a.cut,c.cut,t),lerp(b.cut,d.cut,t),dirty,true,span)
+      lerp(a.cut,c.cut,t),lerp(b.cut,d.cut,t),dirty,true,span,
+      lerp(a.thick,c.thick,t),lerp(b.thick,d.thick,t))
   end
   return moved
 end
 
-local function moveGroup(parts,blade,fx,fy,depth,dirty,span)
+-- When a bus spawns already buried, its front and rear cross sections
+-- have no previous positions to sweep from. Bridge consecutive pairs
+-- only on that first contact and only between similarly aligned rows.
+local function floorGap(left,right,l,r,dirty)
+  local a,b,c,d=left.b,right.b,l.b,r.b
+  local w1,w2=right.side-left.side,r.side-l.side
+  if min(w1,w2)<.4 or max(w1,w2)>2.85 or
+    max(abs(l.side-left.side),abs(r.side-right.side))>.75 or
+    max(abs(a.h-c.h),abs(b.h-d.h))>.7 or
+    max(l.along-left.along,r.along-right.along)>3.5 then return 0 end
+  local n=math.ceil(max(w1,w2)/.23)
+  local moved=0
+  for i=1,n-1 do
+    local t=i/n
+    moved=moved+field.push(lerp(a.x,b.x,t),lerp(a.y,b.y,t),lerp(a.h,b.h,t),
+      lerp(c.x,d.x,t),lerp(c.y,d.y,t),lerp(c.h,d.h,t),
+      lerp(a.cut,b.cut,t),lerp(c.cut,d.cut,t),dirty,true,5,
+      lerp(a.thick,b.thick,t),lerp(c.thick,d.thick,t))
+  end
+  return moved
+end
+
+local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor)
   local n=#parts
   if n==0 then return 0 end
   local sx,sy = -fy,fx
@@ -63,12 +97,13 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span)
     if not back or p.along<back.along then back=p end
   end
   table.sort(parts,bySide)
+  field.beginTransfer(depth)
   local total, pushes, dx, dy = 0,0,0,0
   for i,p in ipairs(parts) do
     local a,b = p.a,p.b
     dx,dy = dx+b.x-a.x,dy+b.y-a.y
     if p.push then
-      total = total + field.push(a.x,a.y,a.h,b.x,b.y,b.h,a.cut,b.cut,dirty,n>1,span)
+      total = total + field.push(a.x,a.y,a.h,b.x,b.y,b.h,a.cut,b.cut,dirty,true,span,a.thick,b.thick)
       pushes = pushes+1
     end
     if i>1 then
@@ -82,8 +117,8 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span)
         for j=i-1,1,-1 do
           local other=parts[j]
           local width,gap = p.side-other.side,abs(p.along-other.along)
-          if width>1.61 or width>best then break end
-          if width>=.24 and gap<=.45 and width+gap<best then
+          if width>2.85 or width>best then break end
+          if width>=.24 and gap<=.7 and width+gap<best then
             q,best=other,width+gap
           end
         end
@@ -94,10 +129,10 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span)
     end
   end
   local len = sqrt(dx*dx+dy*dy)
-  if len < .025*n or n<2 then return pushes end
   local lo,hi = parts[1],parts[n]
-  local side = (dx*sx+dy*sy)/len
-  local forward = (dx*fx+dy*fy)/len
+  local side = (dx*sx+dy*sy)/max(len,.00001)
+  local forward = (dx*fx+dy*fy)/max(len,.00001)
+  if n==1 and len>.001 then sx,sy,side,forward=-dy/len,dx/len,0,1 end
   if not blade then
     local left,right=lo.side,hi.side
     for _,p in ipairs(parts) do
@@ -106,59 +141,116 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span)
     end
   end
   local slide = side*side
-  -- The leading sill of a sideways-moving car cuts a continuous strip
-  -- between sparse body nodes. Without this sweep its own snow bank
-  -- would pass underneath the middle of the car on the following tick.
+  -- Join both sills on long vehicles, even during a straight run or at
+  -- spawn. This fills the gaps between low floor nodes on buses.
   local outer = side>0 and hi or lo
-  if not blade and slide>.025 then
+  if not blade and n>1 and pushes>0 then
     table.sort(parts,byLength)
-    local last
+    local left,right,first,prevLeft,prevRight
+    local start,l,r
     for _,p in ipairs(parts) do
-      if abs(p.side-outer.side)<=.45 then
-        if last and (p.push or last.push) then
-          total = total + fillEdge(last,p,dirty,span,false,true)
-        end
-        last=p
+      first=first or p.first
+      if p.side-lo.side<=.4 then
+        if left and (p.push or left.push) then total=total+fillEdge(left,p,dirty,span,false,true) end
+        left=p
+      elseif hi.side-p.side<=.4 then
+        if right and (p.push or right.push) then total=total+fillEdge(right,p,dirty,span,false,true) end
+        right=p
+      end
+    end
+    if first and n>=4 then
+      for i=1,n+1 do
+        local p=parts[i]
+        if not p or not start or p.along-start>.65 then
+          if prevLeft and l then total=total+floorGap(prevLeft,prevRight,l,r,dirty) end
+          prevLeft,prevRight=l,r
+          start,l,r=p and p.along,p,p
+        elseif p.side<l.side then l=p
+        elseif p.side>r.side then r=p end
       end
     end
   end
-  if total < .0005 then return pushes end
-  -- A blade spreads a wider, softer berm than a door sill. Keep the
-  -- deposition inside a single reachable strip on the next pass.
-  local radius = blade and min(.76,.38+depth*.51) or min(.54,.18+depth*.32)
-  local offset, cap = .16+radius, min(1.55,.65/depth)
-  -- The rest compacts in place. Only transfer freshly displaced material,
-  -- so a stationary car or an already clear run never creates a new bank.
-  local carried = total * (blade and .50 or .32)
+  actor.removed=actor.removed+total
+  if total < .00001 or len < .025*n then
+    field.settle(total,0)
+    return pushes
+  end
+  -- First roll a wave ahead of the actual leading edge. On the next
+  -- pass the blade picks this snow up again, so it travels with the tip.
+  local carried = total * (blade and .84 or .57)
+  local ahead = forward>=0 and 1 or -1
+  local tip = ahead>0 and front or back
+  local radius = blade and min(1.25,.48+depth*.7) or min(.94,.28+depth*.56)
+  local cap = blade and min(.46,depth*1.35) or min(.32,depth*1.1)
+  local offset = .25+radius
+  if n==1 then radius,offset,cap=.15,.32,min(.18,.37*depth) end
+  local placed,wave=0,0
+  local width=hi.side-lo.side
+  if width>.2 and width<=(blade and 5 or 2.85) and slide<.95 then
+    local r=min(.62,.27+.33*depth)
+    local dist=ahead*(.17+.77*r)
+    local volume=carried*(1-slide)*(blade and .37 or .28)
+    local function roll(a,b,share)
+      local u,v=tip.along+dist,tip.along+dist
+      if blade then u,v=a.along+dist,b.along+dist end
+      wave=wave+field.bank(sx*a.side+fx*u,sy*a.side+fy*u,a.b.h,
+        sx*b.side+fx*v,sy*b.side+fy*v,b.b.h,r,volume*share,cap*.82,dirty,
+        a.b.thick,b.b.thick,blade and 'round' or .32)
+    end
+    if blade and tip.side-lo.side>.1 and hi.side-tip.side>.1 then
+      roll(lo,tip,(tip.side-lo.side)/width)
+      roll(tip,hi,(hi.side-tip.side)/width)
+    else
+      roll(lo,hi,1)
+    end
+    actor.front=actor.front+wave
+  end
+  -- Redirect any unplaced portion of the front wave to the flanks.
+  -- A compacted remainder stays in the cut. Never mint new powder on
+  -- an already ploughed run, on a parked vehicle or at a tile seam.
+  local remaining=carried*(1-slide)-wave
   local bias = 0
   if blade then
     -- An angled edge diverts most of the powder to its trailing tip.
     bias = max(-.88,min(.88,forward*(lo.along-hi.along)*2/max(.25,hi.side-lo.side)))
   end
-  local function spill(p,sign)
+  local function spill(p,ox,oy,volume,target)
     local a,b = p.a,p.b
-    local ox,oy = sx*offset*sign,sy*offset*sign
-    local volume = .5*carried*(1-slide)*(1+sign*bias)
-    field.bank(a.x+ox,a.y+oy,a.h,b.x+ox,b.y+oy,b.h,radius,volume,cap,dirty)
+    placed=placed+field.bank(a.x+ox,a.y+oy,a.h,b.x+ox,b.y+oy,b.h,radius,volume,target,dirty,a.thick,b.thick)
   end
-  spill(lo,-1)
-  spill(hi,1)
+  spill(lo,-sx*offset,-sy*offset,.5*remaining*(1-bias),cap*min(1,1-bias*.7))
+  spill(hi, sx*offset, sy*offset,.5*remaining*(1+bias),cap*min(1,1+bias*.7))
   -- A sliding sill rolls powder out along its leading flank. The remaining
   -- shelf stays in world space when the vehicle straightens or reverses.
-  if slide>.025 then
+  if slide>.025 and n>1 then
     local edge = outer.side + (side>0 and offset or -offset)
     local start,finish = back.along-.16,front.along+.16
-    field.bank(sx*edge+fx*start,sy*edge+fy*start,back.b.h,
-      sx*edge+fx*finish,sy*edge+fy*finish,front.b.h,radius,carried*slide,cap,dirty)
+    local flank=field.bank(sx*edge+fx*start,sy*edge+fy*start,back.b.h,
+      sx*edge+fx*finish,sy*edge+fy*finish,front.b.h,radius,carried*slide,cap,dirty,back.b.thick,front.b.thick,.31)
+    placed=placed+flank
+    -- Once the flank is full, spill the excess around both corners.
+    local share=.5*(carried*slide-flank)
+    spill(back,-fx*offset,-fy*offset,share,cap)
+    spill(front,fx*offset,fy*offset,share,cap)
   end
+  actor.placed=actor.placed+placed+wave
+  field.settle(total,placed+wave)
   return pushes
 end
 
-function M.receive(packet, depth, dirty, simClock)
-  if type(packet)~='table' or #packet>96 or #packet%4~=0 or not finite(depth) or depth<=0 then
-    paths = {}
-    return 0
+function M.receive(packet, depth, dirty, simClock, vehicleId)
+  local key=vehicleId or false
+  local actor=vehicles[key]
+  if type(packet)~='table' or #packet>160 or #packet%4~=0 or not finite(depth) or depth<=0 then
+    if actor then actor.paths={} end
+    return 0,{}
   end
+  if not actor then
+    actor={paths={},pushes=0,removed=0,placed=0,front=0}
+    vehicles[key]=actor
+  end
+  local spring=finite(packet.spring) and min(1,max(0,packet.spring)) or 0
+  local paths,support=actor.paths,{}
   local current, body, blade = {}, {}, {}
   local vx,vy = packet.vx,packet.vy
   if not finite(vx) or not finite(vy) then vx,vy=0,0 end
@@ -171,8 +263,13 @@ function M.receive(packet, depth, dirty, simClock)
   for i=1,#packet,4 do
     local id,x,y,z = packet[i],packet[i+1],packet[i+2],packet[i+3]
     if finite(id) and id%1==0 and finite(x) and finite(y) and finite(z) then
-      local h,cut = clearance(x,y,z,depth)
+      local h,cut,thick = clearance(x,y,z,depth)
       if h then
+        local change = field.displacement(x,y,h)
+        if id>=0 then cut=min(cut,1-.92*spring) end
+        local top=h+thick*(1+change)
+        if id>=0 and spring>0 then top=max(top,h+thick*spring*.92) end
+        if z<=top+.05 then support[id]=top end
         local old = paths[id]
         local dist2 = old and (x-old.x)^2+(y-old.y)^2 or 0
         if old then
@@ -188,24 +285,24 @@ function M.receive(packet, depth, dirty, simClock)
         if old and dist2 < 0.035^2 and abs(cut-old.cut)<0.035 and simClock-old.time<0.24 then
           b = old
         else
-          local touches = cut + field.displacement(x,y,h) > 0.002
+          local touches = cut + change > 0.002
           -- Even if the endpoint falls in an existing rut, a moving part
           -- can cross a strip of untouched snow between two observations.
-          push = touches or (old and dist2 >= 0.08^2 and max(cut,old.cut)>0)
-          b = {x=x,y=y,h=h,cut=cut,time=simClock}
+          push = touches or (not old and cut>0) or (old and dist2 >= 0.035^2 and max(cut,old.cut)>0)
+          b = {x=x,y=y,h=h,cut=cut,thick=thick,time=simClock}
         end
         current[id] = b
         if push or b.cut>0 then
           local list = id<0 and blade or body
-          list[#list+1] = {a=old or b,b=b,push=push}
+          list[#list+1] = {a=old or b,b=b,push=push,first=not old}
         end
       end
     end
   end
-  local pushes = moveGroup(blade,true,fx,fy,depth,dirty,span)
-               + moveGroup(body,false,fx,fy,depth,dirty,span)
-  paths, count = current, count + pushes
-  return pushes
+  local pushes = moveGroup(blade,true,fx,fy,depth,dirty,span,actor)
+               + moveGroup(body,false,fx,fy,depth,dirty,span,actor)
+  actor.paths, actor.pushes, count = current, actor.pushes+pushes, count+pushes
+  return pushes,support
 end
 
 return M

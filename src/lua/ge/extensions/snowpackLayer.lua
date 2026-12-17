@@ -1,6 +1,8 @@
 -- Snowpack 3D. Separate game-engine extension for Snow Anywhere! 1.3.1.
 -- No replacements for game files, ground models or the original mod.
 local M = {}
+local roads = require('snowpack/roads')
+local traffic = require('snowpack/traffic')
 local clumps = require('snowpack/clumps')
 local powder = require('snowpack/powder')
 local field = require('snowpack/field')
@@ -14,6 +16,10 @@ local startWheels = 'extensions.load("snowpackWheels") if snowpackWheels then sn
 local stopWheels = 'if snowpackWheels then snowpackWheels.setActive(false) end'
 local active, suspended, failed = false, false, false
 local interval, lifetime, targetCm, drag = 0, 600, nil, 1
+local options={ploughed=false, growth=false, rate=5}
+local weather, ai, grip = {}, false, 'easy'
+local accumulated,initial,trafficReports=0,0,0
+local function resetGrowth() accumulated=0 end
 local configPath='/settings/snowpack3D.json'
 local function automaticDepth(level)
   return 15 * (0.10 + 0.90 * (max(0,min(1,level)-0.24)/0.76)^1.42)
@@ -34,6 +40,7 @@ local function detach()
 end
 
 local function release()
+  traffic.reset()
   body.reset()
   clumps.reset()
   local id = vid
@@ -48,6 +55,7 @@ local function stop(full)
   active, signature, dirty = false, nil, {}
   detach()
   release()
+  roads.reset()
   field.reset()
   mesh.reset(full)
 end
@@ -86,6 +94,10 @@ local function configuration()
   local s = require('snowWeather/settings').values
   local ground = require('snowWeather/ground')
   if not (s and s.modEnabled and s.enabled and ground.appliedStage() >= 4) then return end
+  weather=s
+  grip=s.snowGrip=='real' and 'real' or s.snowGrip=='tyres' and 'tyres' or 'easy'
+  local nextAI=options.ai==true or (options.ai==nil and s.aiVehicles==true)
+  if ai~=nextAI then traffic.reset() ai=nextAI end
   local level = min(1, tonumber(s.snowLevel) or 0)
   if level < 0.23 or targetCm == 0 then return end
   local roads = snowWeather_nature and snowWeather_nature.getRoadStage() or 0
@@ -100,19 +112,22 @@ local function configuration()
 end
 
 local function sync()
-  local metres, roads = configuration()
+  local metres, stage = configuration()
   if not metres then
     if active then stop(false) end
     return
   end
-  local id = string.format('%.4f-%d', metres, roads)
+  local id = string.format('%.4f-%d-%d', metres, stage,options.ploughed and 1 or 0)
   if id ~= signature then
     if active then stop(false) end
     attach()
-    mesh.start(metres, roads, viewRange)
-    active, signature, depth, roadStage = true, id, metres, roads
+    roads.prepare(options.ploughed)
+    initial,trafficReports=metres,0
+    resetGrowth()
+    mesh.start(metres, stage, viewRange)
+    active, signature, depth, roadStage = true, id, metres, stage
     reports, presses, lastDrag = 0, 0, 0
-    log('I','snowpackLayer',string.format('3D cover %.1f cm, road stage %d', metres*100, roads))
+    log('I','snowpackLayer',string.format('3D cover %.1f cm, road stage %d', metres*100, stage))
   end
 end
 
@@ -131,30 +146,35 @@ local function align(v,packet,origin,stride)
   end
 end
 local function contacts(id, packet, origin)
-  if not active or not vid or id ~= vid or type(packet) ~= 'table' or #packet%7 ~= 0 or #packet > 448 then return end
-  local v = be:getObjectByID(vid)
+  local other=traffic.get(id)
+  if not active or not vid or (id~=vid and not other) or type(packet) ~= 'table' or #packet%7 ~= 0 or #packet > 448 then return end
+  local v = be:getObjectByID(id)
   if not v then return end
-  local now, forces, peak = {}, {}, 0
+  local now, forces, metres, peak = {}, {}, {}, 0
+  local history=other and other.prev or prev
   align(v,packet,origin,7)
-  local elapsed=simClock-lastReport
-  if elapsed>0.32 then prev={} end
+  local elapsed=simClock-(other and other.last or lastReport)
+  if elapsed>0.32 then history={} end
   local speed=v.getVelocity and vec3(v:getVelocity()):length() or 0
   local span=min(10,max(5,speed*elapsed*1.3+0.5))
-  lastReport, reports = simClock, reports+1
+  if other then other.last,trafficReports=simClock,trafficReports+1
+  else lastReport, reports = simClock, reports+1 end
   for i = 1, #packet, 7 do
     local wheel, x, y, z, width, load, slip = packet[i],packet[i+1],packet[i+2],packet[i+3],packet[i+4],packet[i+5],packet[i+6]
     if finite(wheel) and wheel%1==0 and finite(x) and finite(y) and finite(z)
       and finite(width) and finite(load) and load>30 and finite(slip) then
       local h, mask = surface.contact(x,y,z)
       if h then
-        if mesh.confirm then mesh.confirm(x,y,h) end
-        local old = prev[wheel]
+        if not other and mesh.confirm then mesh.confirm(x,y,h) end
+        local old = history[wheel]
         local distance = old and ((x-old.x)^2+(y-old.y)^2) or 0
         if old and (distance > span*span or abs(h-old.z)>1.8) then old = nil end
         local fresh = field.looseness(x,y,h)
         local localDepth = depth*powder.factor(x,y)
-        clumps.contact(wheel,x,y,h,width,slip,localDepth*mask,fresh)
-        local strength = min(1,localDepth/0.15) * mask * drag * (0.08 + 0.92*fresh)
+        local cover=localDepth*mask
+        if not other then clumps.contact(wheel,x,y,h,width,slip,cover,fresh) end
+        metres[#metres+1]=string.format('[%d]=%.4f',wheel,cover)
+        local strength = min(1,cover/0.15) * drag * (0.08 + 0.92*fresh)
         if strength>0 then
           forces[#forces+1] = string.format('[%d]=%.4f',wheel,strength)
           peak = max(peak,strength)
@@ -171,8 +191,9 @@ local function contacts(id, packet, origin)
       end
     end
   end
-  prev, lastDrag = now, peak
-  v:queueLuaCommand('if snowpackWheels then snowpackWheels.resistance({'..table.concat(forces,',')..'}) end')
+  if other then other.prev=now else prev, lastDrag = now, peak end
+  v:queueLuaCommand('if snowpackWheels then snowpackWheels.resistance({'..table.concat(forces,',')..
+    '},{'..table.concat(metres,',')..'},"'..grip..'") end')
 end
 
 function M.receive(id, packet,origin)
@@ -181,11 +202,19 @@ function M.receive(id, packet,origin)
 end
 
 local function underside(id,packet,origin)
-  if not active or not vid or id~=vid or type(packet)~='table' or #packet>1024 then return end
-  local v=be:getObjectByID(vid)
+  if not active or not vid or (id~=vid and not traffic.get(id)) or type(packet)~='table' or #packet>1024 then return end
+  local v=be:getObjectByID(id)
   if not v then return end
   align(v,packet,origin,4)
-  body.receive(packet,depth,dirty,simClock)
+  local _,heights=body.receive(packet,depth,dirty,simClock,id)
+  if id==vid and heights and clumps.sweep then clumps.sweep(packet,heights) end
+  if heights then
+    local points={}
+    for node,z in pairs(heights) do
+      if finite(node) and finite(z) then points[#points+1]=string.format('[%d]=%.4f',node,z) end
+    end
+    v:queueLuaCommand('if snowpackWheels then snowpackWheels.support({'..table.concat(points,',')..'}) end')
+  end
 end
 function M.receiveBody(id,packet,origin)
   local ok,err=pcall(underside,id,packet,origin)
@@ -202,6 +231,15 @@ local function tick(dt, sim)
   if not active then return end
   sim = max(0,sim or 0)
   simClock = simClock+sim
+  if options.growth and weather.snowfall and sim>0 then
+    local factor=max(0,min(1,tonumber(weather.intensity) or .45))
+    accumulated=min(2-initial,accumulated+sim*factor*options.rate/6000)
+    local grown=initial+accumulated
+    if grown-depth>=.00999 or (grown>=2 and depth<2) then
+      depth=grown
+      mesh.setDepth(depth)
+    end
+  end
   field.advance(sim, lifetime)
   local v = be:getPlayerVehicle(0)
   if not v then
@@ -219,11 +257,13 @@ local function tick(dt, sim)
   if centre and (abs(centre.z-p.z)>2.5 or (centre.x-p.x)^2+(centre.y-p.y)^2>225) then
     -- Teleported or changed decks. Reprobe the ground, retain tyre history.
     mesh.start(depth,roadStage,viewRange)
+    traffic.reset()
     prev = {}
     body.reset()
     clumps.reset()
   end
   centre = {x=p.x,y=p.y,z=p.z}
+  traffic.update(dt or 0,vid,p,ai)
   mesh.update(p.x,p.y,p.z,dirty,dt,sim)
   clumps.update(v,sim)
 end
@@ -237,7 +277,7 @@ end
 
 function M.status()
   local count, builds, farCount, queued, trailCount, tris, core = mesh.stats()
-  return {active=active, coreReady=core, triangles=tris, meshes=count, builds=builds, reports=reports, presses=presses,
+  return {active=active, traffic=traffic.count(), trafficReports=trafficReports, coreReady=core, triangles=tris, meshes=count, builds=builds, reports=reports, presses=presses,
     range=viewRange, clumps=clumps.count(), bodyPresses=body.count(), distant=farCount or 0, queued=queued or 0, trails=trailCount or 0,
     lastDrag=lastDrag, tiles=field.count(), depthCm=active and depth*100 or 0, failed=failed}
 end
@@ -263,10 +303,28 @@ function M.getSnowDepth()
   local level=snowWeather_core and tonumber(require('snowWeather/settings').values.snowLevel) or 1
   return math.floor(automaticDepth(level>=0.23 and level or 1)+0.5)
 end
+local function save()
+  jsonWriteFile(configPath,{depthCm=targetCm,ai=options.ai,ploughed=options.ploughed,
+    growth=options.growth,rate=options.rate},true)
+end
+function M.getOptions()
+  local s=snowWeather_core and require('snowWeather/settings').values or {}
+  return {depth=M.getSnowDepth(),current=active and math.floor(depth*100+.5) or 0,
+    ai=options.ai==true or (options.ai==nil and s.aiVehicles==true),
+    ploughed=options.ploughed,growth=options.growth,rate=options.rate}
+end
+function M.setOption(name,value)
+  if name=='rate' and finite(value) then options.rate=min(60,max(1,math.floor(value+.5)))
+  elseif (name=='ai' or name=='ploughed' or name=='growth') and type(value)=='boolean' then options[name]=value
+  else return M.getOptions() end
+  interval=0
+  save()
+  return M.getOptions()
+end
 function M.setSnowDepth(cm)
   if not finite(cm) then return end
   M.setDepth(math.floor(cm+0.5))
-  jsonWriteFile(configPath,{depthCm=targetCm},true)
+  save()
   return targetCm
 end
 function M.setDrag(value)
@@ -285,19 +343,28 @@ function M.onExtensionLoaded()
   clumps.reset()
   if jsonReadFile and FS:fileExists(configPath) then
     local ok,s=pcall(jsonReadFile,configPath)
-    if ok and type(s)=='table' and finite(s.depthCm) then M.setDepth(s.depthCm) end
+    if ok and type(s)=='table' then
+      if finite(s.depthCm) then M.setDepth(s.depthCm) end
+      if type(s.ai)=='boolean' then options.ai=s.ai end
+      options.ploughed=s.ploughed==true
+      options.growth=s.growth==true
+      if finite(s.rate) then options.rate=min(60,max(1,math.floor(s.rate+.5))) end
+    end
   end
   restart()
   log('I','snowpackLayer','Snowpack 3D loaded')
 end
 function M.onVehicleDestroyed(id)
+  traffic.drop(id,true)
   if vid==id then
+    traffic.reset()
     vid, prev, centre, lastDrag = nil, {}, nil, 0
     body.reset()
     clumps.reset()
   end
 end
 function M.onVehicleResetted(id)
+  traffic.drop(id)
   if id==vid then
     release()
     if active then mesh.start(depth,roadStage,viewRange) end

@@ -3,6 +3,7 @@
 local drift=require('snowpack/powder')
 local field=require('snowpack/field')
 local surface=require('snowpack/surface')
+local roads=require('snowpack/roads')
 local edges=require('snowpack/edges')
 local M={}
 local min,max,abs,sqrt,sin,floor=math.min,math.max,math.abs,math.sqrt,math.sin,math.floor
@@ -12,12 +13,17 @@ local disturbed={}
 local head,cx,cy,ox,oy,ax,ay,az,range=1
 local radius=190
 local depth,material,stage,drop
+local recoat=false
 local upWorld=vec3(0,1,0)
 
 function M.reset()
   tiles,pools,queue,tracks={},{},{},{}
   disturbed={}
+  recoat=false
   head,cx,cy,ox,oy,ax,ay,az,range=1
+end
+function M.setDepth(metres)
+  depth,recoat=metres,true
 end
 function M.start(d,m,publish,remove,metres)
   depth,material,stage,drop=d,m,publish,remove
@@ -56,6 +62,7 @@ end
 
 local function sample(t,n,pz)
   local base,powder,cells={},{},{}
+  local dirt,roof=roads.enabled() and {} or nil,nil
   local k,step=0,block/n
   for j=0,n do
     local y=t.y+j*step
@@ -63,13 +70,17 @@ local function sample(t,n,pz)
       k=k+1
       local x=t.x+i*step
       local dist=sqrt((x-ox)^2+(y-oy)^2)
-      local h,mask=surface.farProbe(x,y,pz,dist)
+      local h,mask,amount,upper=surface.farProbe(x,y,pz,dist,step)
+      if dirt then dirt[k]=amount or 0 end
+      if upper then roof=roof or {} roof[k]=upper end
       base[k]=h
       powder[k]=depth*mask
     end
   end
-  surface.repair(base,powder,cells,n,step,t.x,t.y,depth)
+  surface.repair(base,powder,cells,n,step,t.x,t.y,depth,dirt)
   surface.scatter(base,powder,n,step,t.x,t.y,depth)
+  t.shiftX,t.shiftY=edges.round(base,powder,cells,n,step)
+  t.dirt,t.roof,t.sampleDepth=dirt,roof,depth
   t.base,t.powder,t.cells,t.n,t.lastZ=base,powder,cells,n,pz
 end
 
@@ -80,6 +91,9 @@ local function render(t)
   local verts,normals,uvs,faces,ids=s.part.verts,s.part.normals,s.part.uvs,s.part.faces,s.ids
   local k,nf,span,step=0,0,n+1,block/n
   local tracksHere=tracks[field.key(t.bx,t.by)]
+  local dx,dy,scale=t.shiftX,t.shiftY,depth/t.sampleDepth
+  t.published=depth
+  s.part.material=material
   disturbed[t]=nil
   s.base=base
   for j=0,n do
@@ -89,7 +103,7 @@ local function render(t)
       local x=t.x+i*step
       local v,uv=verts[k],uvs[k]
       local h=base[k] or 0
-      local f=P[k]
+      local f=P[k]*scale
       -- The background follows the same drifts slightly below the near
       -- layer. Rebuild only on an actual new cut, never on a grid crossing.
       f=f-min(.006,.20*f)
@@ -99,6 +113,7 @@ local function render(t)
         f=f*field.smooth((r-d)/max(25,range*0.34))
       end
       v.x,v.y,v.z=x,y,h+(f>0.003 and f or -0.02)
+      if dx and dx[k] then v.x,v.y=x+dx[k],y+dy[k] end
       uv.u,uv.v=drift.uv(x,y)
     end
   end
@@ -135,8 +150,7 @@ local function render(t)
   end
   for i=#faces,nf+1,-1 do faces[i]=nil end
   if nf==0 then stage(t,nil) return end
-  s.lod[1][2]=edges.close(s,n)
-  stage(t,s.lod)
+  stage(t,edges.finish(s,n,step,t.dirt,t.roof,depth))
 end
 
 -- In aerial views the free camera may be nowhere near the car. Stream a
@@ -160,6 +174,7 @@ local function plan(px,py,pz,fx,fy)
   ox,oy,ax,ay,az=px,py,fx,fy,pz
   range=radius
   local old=tiles
+  recoat=false
   tiles,queue,head={},{},1
   local function include(x,y)
     local extent=range+18
@@ -177,7 +192,7 @@ local function plan(px,py,pz,fx,fy)
             t.want=near and 32 or (d<68 or (t.n==16 and d<82)) and 16 or 8
             local faded=d>range*0.66-24
             t.reprobe=d<30 and t.n and math.abs(pz-(t.lastZ or pz))>4
-            if t.reprobe or t.n~=t.want or faded~=t.fade or (faded and abs((t.last or 0)-d)>21) then
+            if t.published~=depth or t.reprobe or t.n~=t.want or faded~=t.fade or (faded and abs((t.last or 0)-d)>21) then
               t.nextFade,t.dist=faded,d
               -- Refresh the outside fade after all missing blocks.
               t.priority=d+((t.n or 0)>t.want and 180 or t.n==t.want and 205 or t.n and d>30 and 110 or 0)
@@ -200,7 +215,7 @@ function M.update(px,py,pz,tx,ty,frame,busy)
   local changed=cx~=tx or cy~=ty
   if changed or frame%8==0 then
     local fx,fy=focus(px,py,pz)
-    if not ox or (px-ox)^2+(py-oy)^2>12^2 or (fx-ax)^2+(fy-ay)^2>12^2
+    if not ox or (recoat and head>#queue) or (px-ox)^2+(py-oy)^2>12^2 or (fx-ax)^2+(fy-ay)^2>12^2
        or abs(pz-az)>5 then plan(px,py,pz,fx,fy) end
   end
   local budget=busy and 520 or 760

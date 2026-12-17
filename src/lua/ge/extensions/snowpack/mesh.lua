@@ -3,6 +3,7 @@
 local drift = require('snowpack/powder')
 local field = require('snowpack/field')
 local surface = require('snowpack/surface')
+local roads = require('snowpack/roads')
 local edges = require('snowpack/edges')
 local distant = require('snowpack/distant')
 local farLive,viewRange=0,190
@@ -15,6 +16,7 @@ local GROUP, MAT = 'Snowpack3DTransientGeometry', 'Snowpack3DOutdoorPowder'
 local tiles, centreX, centreY, group = {}
 local previous, pending = {}, {}
 local tracks, trackCount = {}, 0
+local remote, remoteCount = {}, 0
 local frame, slow = 0, 0
 local uploadDelay = 2
 local triangles=0
@@ -22,24 +24,25 @@ local priorX,priorY,still
 local depth, builds, live, material, hiddenFrames = 0, 0, 0, MAT, 0
 local allocations = {}
 
-local function ensureMaterial()
-  -- The parent already supplies a PBR ground material. Sharing it keeps
-  -- the outer edge close to the map's tint and specular response.
-  material = scenetree.findObject('snowwx_groundSnow') and 'snowwx_groundSnow' or MAT
-  if material ~= MAT then return end
-  if scenetree.findObject(MAT) then return end
+local function makeMaterial(name,color)
+  if scenetree.findObject(name) then return end
   local m = createObject('Material')
   local art = '/art/snowWeather/terrain/'
   local properties = {
-    mapTo = MAT, version = '1.5', activeLayers = '1', doubleSided = '0',
-    baseColorFactor = '1 1 1 1', metallicFactor = '0', roughnessFactor = '1',
+    mapTo = name, version = '1.5', activeLayers = '1', doubleSided = '0',
+    baseColorFactor = color, metallicFactor = '0', roughnessFactor = '1',
     roughnessMap = art .. 'snowwx_mesh_r.data.png', useAnisotropic = '1',
     baseColorMap = art .. 'snowwx_v1_diffuse.color.png',
     normalMap = art .. 'snowwx_detail_nm.normal.png'
   }
   for k, v in pairs(properties) do m:setField(k, 0, v) end
   m.canSave = false
-  m:registerObject(MAT)
+  m:registerObject(name)
+end
+local function ensureMaterial()
+  material = scenetree.findObject('snowwx_groundSnow') and 'snowwx_groundSnow' or MAT
+  if material==MAT then makeMaterial(MAT,'1 1 1 1') end
+  if roads.enabled() then makeMaterial(edges.silt,'0.915 0.908 0.90 1') end
 end
 
 local function deleteObject(name)
@@ -49,6 +52,7 @@ end
 
 function M.reset(release)
   distant.reset()
+  surface.resetCanopy()
   triangles=0
   priorX,priorY,still=nil,nil,0
   farLive=0
@@ -57,9 +61,11 @@ function M.reset(release)
   tiles, centreX, centreY, group, builds, live = {}, nil, nil, nil, 0, 0
   previous, pending = {}, {}
   tracks, trackCount = {}, 0
+  remote, remoteCount = {}, 0
   frame, slow = 0, 0
   if release then
     deleteObject(MAT)
+    deleteObject(edges.silt)
     allocations = {}
   end
 end
@@ -123,6 +129,16 @@ function M.start(metres, road, range)
   scenetree.MissionGroup:addObject(group.obj or group)
 end
 
+-- Snowfall changes depth without invalidating the static ground,
+-- catalogue of tracks or pending GPU uploads.
+function M.setDepth(metres)
+  if not group or metres<=0 or depth==metres then return end
+  depth=metres
+  for _,t in pairs(tiles) do t.dirty=true end
+  for _,t in pairs(tracks) do t.revisit=0 end
+  distant.setDepth(metres)
+end
+
 drop=function(t)
   if t.mesh then
     t.mesh:delete()
@@ -142,25 +158,34 @@ end
 local function sample(t, px, py, pz)
   local step, stride = size / coarse, coarse + 1
   local base, powder, cells, misses = {}, {}, {}, 0
+  local dirt,roof=roads.enabled() and {} or nil,nil
+  local road=false
   for j = 0, coarse do
     for i = 0, coarse do
       local x, y = t.x + i * step, t.y + j * step
       local rise = 1.15 + min(3.6, 0.37 * sqrt((px - x)^2 + (py - y)^2))
-      local h,mask
+      local h,mask,amount,upper
       if t.groundHint then
-        h,mask=surface.probe(x,y,t.groundHint,.78)
+        h,mask,amount,upper=surface.probe(x,y,t.groundHint,.78)
       end
-      if not h then h,mask=surface.probe(x,y,pz,rise) end
+      if not h then h,mask,amount,upper=surface.probe(x,y,pz,rise) end
       -- A steep grade can leave the far strip outside the regular probe.
       -- Only extend a failed distant ray, never a contact below the car.
-      if not h and rise>3.5 then h, mask=surface.probe(x, y, pz, rise+2.5) end
+      if not h and rise>3.5 then h,mask,amount,upper=surface.probe(x,y,pz,rise+2.5) end
       local index = j * stride + i + 1
+      if dirt then
+        dirt[index]=amount or 0
+        if dirt[index]>.02 then road=true end
+      end
+      if upper then roof=roof or {} roof[index]=upper end
       base[index] = h
       powder[index] = mask * depth
     end
   end
-  misses = surface.repair(base,powder,cells,coarse,step,t.x,t.y,depth)
+  misses = surface.repair(base,powder,cells,coarse,step,t.x,t.y,depth,dirt)
   surface.scatter(base,powder,coarse,step,t.x,t.y,depth)
+  t.shiftX,t.shiftY=edges.round(base,powder,cells,coarse,step)
+  t.dirt,t.roof,t.sampleDepth=road and dirt or nil,roof,depth
   t.base, t.powder, t.cells = base, powder, cells
   local U,V=t.U or {},t.V or {}
   if not t.U then
@@ -218,6 +243,10 @@ local function vertices(t, history, n, pool)
   local P, H, corner, verts, uvs = t.scale, t.base, coarse+1, pool.part.verts, pool.part.uvs
   local div, step, k = n/coarse, size/n, 0
   local U,V=t.U,t.V
+  local dx,dy,dirt,roof=t.shiftX,t.shiftY,t.dirt,t.roof
+  local factor=depth/t.sampleDepth
+  if dirt then pool.stain=pool.stain or {} end
+  if roof then pool.upper=pool.upper or {} end
   for j = 0, n do
     local y = t.y + j*step
     local row = min(coarse-1, floor(j/div))
@@ -230,12 +259,30 @@ local function vertices(t, history, n, pool)
       local b, c, d = a+1, a+corner, a+corner+1
       local fallback = H[a] or H[b] or H[c] or H[d] or t.hint
       local base = mix(H[a] or fallback, H[b] or fallback, H[c] or fallback, H[d] or fallback, u,v)
-      local thick = mix(P[a],P[b],P[c],P[d],u,v)
+      local thick = mix(P[a],P[b],P[c],P[d],u,v)*factor
       local change = history and field.read(history, j*(fine/n)*(fine+1)+i*(fine/n)+1, base) or 0
       local p, tex = verts[k], uvs[k]
       p.x, p.y = x, y
+      if dx then
+        p.x=x+mix(dx[a] or 0,dx[b] or 0,dx[c] or 0,dx[d] or 0,u,v)
+        p.y=y+mix(dy[a] or 0,dy[b] or 0,dy[c] or 0,dy[d] or 0,u,v)
+      end
+      if dirt then pool.stain[k]=mix(dirt[a],dirt[b],dirt[c],dirt[d],u,v) end
+      if roof then
+        local valid=(u==1 or v==1 or roof[a]) and (u==0 or v==1 or roof[b])
+          and (u==1 or v==0 or roof[c]) and (u==0 or v==0 or roof[d])
+        pool.upper[k]=valid and mix(roof[a] or 0,roof[b] or 0,roof[c] or 0,roof[d] or 0,u,v)
+      end
       p.z = base + (thick > 0.003 and max(0.005, thick*(1+change)) or -0.015)
       tex.u,tex.v=mix(U[a],U[b],U[c],U[d],u,v),mix(V[a],V[b],V[c],V[d],u,v)
+      if change~=0 then
+        -- A top-down UV projection stretches the full bank over a few
+        -- centimetres of texture. Give cuts and piles their own vertical
+        -- travel, continuous with the untouched snow at either shoulder.
+        local h=p.z-base-thick
+        tex.u=tex.u+h*(.218+.047*h)
+        tex.v=tex.v+h*(.123-.077*h)
+      end
       pool.visible[k] = thick > 0.003
       pool.base[k] = base
       -- A sample on a valid cell's boundary is usable even when the
@@ -247,6 +294,28 @@ local function vertices(t, history, n, pool)
   end
 end
 
+-- Tyre tiles can be drawn at either 8 or 16 cm. Odd samples on a fine
+-- border must lie exactly on the coarse segment, even on a steep bank.
+-- Otherwise the gap-filling skirt sticks up like a fin at every crossing.
+local function stitch(pool,n)
+  local v,uv=pool.part.verts,pool.part.uvs
+  local function line(k,offset)
+    if not pool.visible[k] or not (pool.valid[k-offset] and pool.valid[k+offset]) then return end
+    local a,b=uv[k-offset],uv[k+offset]
+    local p,q=v[k-offset],v[k+offset]
+    if abs(pool.base[k-offset]-pool.base[k+offset])>.24 then return end
+    v[k].z=(p.z+q.z)*.5
+    uv[k].u,uv[k].v=(a.u+b.u)*.5,(a.v+b.v)*.5
+  end
+  local side=n+1
+  for i=1,n-1,2 do
+    line(1+i,1)
+    line(1+i+n*side,1)
+    line(1+i*side,side)
+    line(side+i*side,side)
+  end
+end
+
 local function geometry(t, history, low)
   local n = history and (low and fine/2 or fine) or coarse
   local pool = scratch(n)
@@ -255,6 +324,7 @@ local function geometry(t, history, low)
   local verts, normals, faces = part.verts, part.normals, part.faces
   local side, div, step = n+1, n/coarse, size/n
   vertices(t, history, n, pool)
+  if n==fine then stitch(pool,n) end
   local nf, k = 0, 0
   for j = 0, n do
     for i = 0, n do
@@ -282,8 +352,7 @@ local function geometry(t, history, low)
   end
   for i = #faces, nf+1, -1 do faces[i] = nil end
   if nf > 0 then
-    pool.lod[1][2] = edges.close(pool,n)
-    return pool.lod
+    return edges.finish(pool,n,step,t.dirt and pool.stain,t.roof and pool.upper,depth)
   end
 end
 
@@ -381,6 +450,52 @@ local function keepTrack(t)
   trackCount=trackCount+1
 end
 
+-- Non-player stamps can arrive well beyond the player's 7x7 patch.
+-- Coalesce changes by field key and share the existing trail mesh limit.
+-- The far mesh stays intact until a replacement is ready for upload.
+local function enqueueRemote(k)
+  if viewRange==0 or remote[k] or remoteCount>=88 or not field.lookup(k) then return end
+  local tx=floor(k/key(1,0)+.5)
+  local ty=k-key(tx,0)
+  remote[k]={tx=tx,ty=ty,since=frame}
+  remoteCount=remoteCount+1
+end
+
+local function updateRemote(px,py,pz)
+  local limit=min(58,viewRange*.82)
+  local chosen,best=nil,math.huge
+  for k,q in pairs(remote) do
+    local dist=((q.tx+.5)*size-px)^2+((q.ty+.5)*size-py)^2
+    if tiles[k] or dist>limit*limit or not field.lookup(k) then
+      remote[k],remoteCount=nil,remoteCount-1
+    elseif not tracks[k] or not tracks[k].due then
+      local score=dist-(frame-q.since)*90
+      if score<best then chosen,best=k,score end
+    end
+  end
+  if not chosen then return false end
+  local q,t,h=remote[chosen],tracks[chosen],field.lookup(chosen)
+  remote[chosen],remoteCount=nil,remoteCount-1
+  if t then
+    stage(t,geometry(t,h,true))
+    t.age,t.revisit=frame,field.now()+.055
+  else
+    local i=next(h.amount)
+    if not i then return true end
+    t={k=chosen,tx=q.tx,ty=q.ty,x=q.tx*size,y=q.ty*size,groundHint=h.z[i]}
+    sample(t,px,py,pz)
+    fade(t)
+    local data=geometry(t,h,true)
+    if data then
+      stage(t,data)
+      distant.track(q.tx,q.ty,true)
+      t.cut=true
+      keepTrack(t)
+    end
+  end
+  return true
+end
+
 local function move(px,py,pz)
   local cx,cy=locate(px,centreX),locate(py,centreY)
   if centreX==cx and centreY==cy then return end
@@ -412,9 +527,11 @@ local function move(px,py,pz)
         local h=field.lookup(k)
         local data=geometry(t,h,true)
         stage(t,data)
-        if h and data then
+        -- The far grid cannot resolve the preploughed lanes. Cut it
+        -- away under the whole road tile, not only after the first tyre.
+        if (h or t.dirt) and data then
           distant.track(tx,ty,true)
-          t.cut,t.dirty=true,true
+          t.cut,t.dirty=true,h~=nil
         end
       else
         if edge or t.edge then t.edge,t.dirty=edge,true fade(t) end
@@ -440,7 +557,7 @@ local function refresh(t,px,py,pz)
   local data=geometry(t,history,low)
   if data or not t.retry then
     stage(t,data)
-    local cut=data and history and true or false
+    local cut=data and (history or t.dirt) and true or false
     if cut~=t.cut and (cut or t.cut) then distant.track(t.tx,t.ty,cut) end
     t.cut=cut
     t.refine=low and t.near and history and frame+6 or nil
@@ -457,6 +574,7 @@ function M.update(px,py,pz,dirty,dt,sim)
     hide(false)
   end
   frame=frame+1
+  surface.updateCanopy(depth,dt)
   local movement=priorX and (px-priorX)^2+(py-priorY)^2 or 0
   local fast=movement>.45^2
   still=movement<.006^2 and min(5,still+1) or 0
@@ -466,7 +584,8 @@ function M.update(px,py,pz,dirty,dt,sim)
   move(px,py,pz)
   for k in pairs(dirty) do
     local t=tiles[k]
-    if t then t.dirty,t.stamped=true,true end
+    if t then t.dirty,t.stamped=true,true
+    else enqueueRemote(k) end
     dirty[k]=nil
   end
   local now=field.now()
@@ -502,7 +621,11 @@ function M.update(px,py,pz,dirty,dt,sim)
     end
     if follow then refresh(follow,px,py,pz) best=best+1 end
   end
-  if best<3 then
+  -- At most one background trail build. Keep periodic capacity for
+  -- expired tracks even with a continuous stream of traffic.
+  local remoteBuilt=best<3 and remoteCount>0 and frame%8~=0 and updateRemote(px,py,pz)
+  if remoteBuilt then best=best+1 end
+  if best<3 and not remoteBuilt then
     for _,t in pairs(tracks) do
       if not t.due and now>=t.revisit then
         local h=field.lookup(t.k)

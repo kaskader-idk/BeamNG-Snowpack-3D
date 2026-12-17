@@ -2,6 +2,8 @@
 -- tile enters the patch, never for every vertex on a tyre update.
 local M = {}
 local drift=require('snowpack/powder')
+local roads=require('snowpack/roads')
+local edges=require('snowpack/edges')
 local abs, min, max = math.abs, math.min, math.max
 local origin, down, up = vec3(), vec3(0,0,-1), vec3(0,0,1)
 local water, sea, paved, roadStage, terrain = {}, -math.huge, {}, 0
@@ -53,21 +55,29 @@ end
 local function roofRay(x,y,z)
   origin:set(x, y, z + 0.32)
   local ceiling = castRayStatic(origin, up, 18)
-  return ceiling and ceiling >= 0 and ceiling < 18
+  if ceiling and ceiling >= 0 and ceiling < 18 then return ceiling+.32 end
 end
 
--- Only spend extra rays on a ceiling hit. A narrow rail, sign or pipe
--- leaves open sky on opposite sides. A roof or an overhang still blocks
--- snow up to its edge, including the corners of a building.
-local function sheltered(x,y,z)
-  if not roofRay(x,y,z) then return false end
-  return (roofRay(x-0.42,y,z) or roofRay(x+0.42,y,z))
-    and (roofRay(x,y-0.42,z) or roofRay(x,y+0.42,z))
+-- Only perform width tests on ceiling hits. Looking for open sky on
+-- *opposite* sides keeps the corners of buildings dry. A tall, narrow
+-- bridge allows windblown snow under its deck. A twig hardly blocks it.
+local function porous(x,y,z,r)
+  return (not roofRay(x-r,y,z) and not roofRay(x+r,y,z))
+      or (not roofRay(x,y-r,z) and not roofRay(x,y+r,z))
+end
+local function exposure(x,y,z,ceiling)
+  if not ceiling then return 1 end
+  if porous(x,y,z,.42) then return 1 end
+  if porous(x,y,z,1.26) then return .72 end
+  if ceiling<1.6 then return 0 end
+  local reach=min(3.8,.85*ceiling)
+  if porous(x,y,z,reach) then return min(.48,.16+.05*ceiling) end
+  return 0
 end
 
 -- A soft mask where an unsnowed road meets its shoulders.
-local function cover(x, y, z)
-  if wet(x,y,z) or sheltered(x,y,z) then return 0 end
+local function roadway(x,y,z,step)
+  if roads.enabled() then return roads.profile(x,y,z,step) end
   if roadStage >= 5 then return 1 end
   origin:set(x, y, z)
   if roadStage < 4 and pavedTerrain(origin) then return 0 end
@@ -80,6 +90,15 @@ local function cover(x, y, z)
   local radius = 0.5 * ((nodes[a].radius or 3) + (nodes[b].radius or 3))
   local fraction = roadStage < 3 and 0 or (roadStage == 3 and 0.25 or 0.67)
   return fraction + (1 - fraction) * min(1, max(0, (d - radius - 0.12) / 0.65))
+end
+
+local function cover(x,y,z,step)
+  if wet(x,y,z) then return 0 end
+  local ceiling=roofRay(x,y,z)
+  local light=exposure(x,y,z,ceiling)
+  if light==0 then return 0 end
+  local m,dirt=roadway(x,y,z,step)
+  return m*light,dirt,ceiling
 end
 
 -- A collision rebuild can drop terrain triangles from static ray casts
@@ -106,22 +125,39 @@ local function height(x,y,hint,rise)
   return recover(hint+rise,reach)
 end
 
-function M.probe(x, y, hint, rise)
-  local z = height(x,y,hint,rise)
+-- When looking through a thin crossing, anchor the interactive layer to
+-- the player's road. The extra deck is rendered separately when enough
+-- adjacent samples agree. Never promote isolated branches to a snow slab.
+local function layers(x,y,z,hint,nearby,step)
   if not z then return nil,0 end
-  return z, cover(x, y, z)
+  if nearby and z-hint>1.8 and z-hint<11 then
+    local low=height(x,y,hint,1.45)
+    if low and z-low>1.75 then
+      local mask,dirt,over=cover(x,y,low,step)
+      if over and mask>0 and over<z-low+.5 then return low,mask,dirt,z end
+    end
+  end
+  local mask,dirt,over=cover(x,y,z,step)
+  if nearby and mask>0 and over and over>1.75 and over<11 then
+    local roof=height(x,y,z+over,1.6)
+    if roof and roof-z>1.75 then return z,mask,dirt,roof end
+  end
+  return z,mask,dirt
+end
+function M.probe(x, y, hint, rise)
+  return layers(x,y,height(x,y,hint,rise),hint,true)
 end
 
 -- Look near the vehicle's deck first. An unconditional high cast can
 -- land on a bridge/roof over the road. Expand only across steep grades.
-function M.farProbe(x,y,hint,distance)
+function M.farProbe(x,y,hint,distance,step)
   local z = height(x,y,hint,4.75)
   if not z then
     local rise = min(55,1.15+0.45*distance)
     if rise>4.75 then z = height(x,y,hint,rise) end
   end
   if not z then return nil,0 end
-  return z,cover(x,y,z)
+  return layers(x,y,z,hint,distance<65,step)
 end
 
 -- Reconstruct only narrow interruptions that have matching ground on
@@ -136,7 +172,34 @@ local function across(x,y,dx,dy,a,b,offA,offB,current,step)
 end
 
 local changes={}
-function M.repair(base,powder,cells,n,step,x0,y0,depth)
+-- Try a longer chord for a two- or three-sample stem or gap. The rim
+-- needs to match on both sides. Don't project over an open ledge.
+local function chord(base,k,offset,i,n,x,y,dx,dy,h,step)
+  local a=i>0 and base[k-offset]
+  local b=i<n and base[k+offset]
+  if not a and not b and i>0 and i<n then return end
+  local function at(side,dist,anchor)
+    if i+side*dist>=0 and i+side*dist<=n then return base[k+side*dist*offset] end
+    if anchor then return height(x+dx*side*dist,y+dy*side*dist,anchor,step*1.6) end
+  end
+  local first,last=1,1
+  if i>0 and (not a or (h and abs(h-a)<step*.68)) then first=2 a=at(-1,2,b or a) end
+  if i<n and (not b or (h and abs(h-b)<step*.68)) then last=2 b=at(1,2,a or b) end
+  if i==0 and b then
+    a=at(-1,1,b)
+    if not a or h and abs(h-a)<step*.68 then first=2 a=at(-1,2,b) end
+  end
+  if i==n and a then
+    b=at(1,1,a)
+    if not b or h and abs(h-b)<step*.68 then last=2 b=at(1,2,a) end
+  end
+  if a and b and abs(a-b)<step*.49*(first+last) then
+    if h and (min(abs(h-a),abs(h-b))<step*.68 or (a-h)*(b-h)<0) then return end
+    local mid=a+(b-a)*first/(first+last)
+    if not h or abs(mid-h)>step*.86 then return mid end
+  end
+end
+function M.repair(base,powder,cells,n,step,x0,y0,depth,dirt)
   local stride,misses=n+1,0
   for j=0,n do
     for i=0,n do
@@ -145,11 +208,18 @@ function M.repair(base,powder,cells,n,step,x0,y0,depth)
       local l,r=i>0 and base[k-1],i<n and base[k+1]
       local s,u=j>0 and base[k-stride],j<n and base[k+stride]
       if not h then misses=misses+1 end
-      if not h or (l and abs(l-h)>step*0.68) or (r and abs(r-h)>step*0.68)
+      local rim=(i==0 and base[k+2]) or (i==n and base[k-2])
+      local edge=(j==0 and base[k+stride*2]) or (j==n and base[k-stride*2])
+      if not h or (rim and abs(rim-h)>step*1.35) or (edge and abs(edge-h)>step*1.35)
+        or (l and abs(l-h)>step*0.68) or (r and abs(r-h)>step*0.68)
         or (s and abs(s-h)>step*0.68) or (u and abs(u-h)>step*0.68) then
         local x,y=x0+i*step,y0+j*step
         local a=across(x,y,step,0,l,r,i==0,i==n,h,step)
         local b=across(x,y,0,step,s,u,j==0,j==n,h,step)
+        if not a and not b and step<=.81 then
+          a=chord(base,k,1,i,n,x,y,step,0,h,step)
+          b=chord(base,k,stride,j,n,x,y,0,step,h,step)
+        end
         if a and b then
           if abs(a-b)<step*0.5 then changes[k]=(a+b)*0.5 end
         elseif a or b then
@@ -163,21 +233,27 @@ function M.repair(base,powder,cells,n,step,x0,y0,depth)
     local i,j=(k-1)%stride,math.floor((k-1)/stride)
     local x,y=x0+i*step,y0+j*step
     if not base[k] then misses=misses-1 end
-    local mask=(base[k] and wet(x,y,base[k])) and 0 or cover(x,y,z)
+    local mask,stain=cover(x,y,z,step)
+    if base[k] and wet(x,y,base[k]) then mask=0 end
+    if dirt then dirt[k]=stain or 0 end
     base[k],powder[k]=z,mask*depth
     changes[k]=nil
   end
   -- Two short risers on a diagonal may exceed the old four-corner
   -- height range, even though no individual edge approaches a cliff.
+  local broken=false
   for j=1,n do
     for i=1,n do
       local k=j*stride+i+1
       local a,b,c,d=base[k-stride-1],base[k-stride],base[k-1],base[k]
-      cells[(j-1)*n+i]=a and b and c and d and
+      local valid=a and b and c and d and
         (max(a,b,c,d)-min(a,b,c,d)<step*1.12 or
           max(abs(a-b),abs(a-c),abs(d-b),abs(d-c))<step*0.92)
+      cells[(j-1)*n+i]=valid
+      if not valid then broken=true end
     end
   end
+  if broken then edges.prune(cells,n,base) end
   return misses
 end
 
@@ -222,7 +298,72 @@ function M.contact(x,y,tyreZ,maxDepth)
   local z=distance and distance>=0 and distance<reach+.35 and tyreZ+.34-distance
   if not z then z=recover(tyreZ+.34,reach+.35) end
   if not z or z-tyreZ>(maxDepth and .08 or .5) or tyreZ-z>reach then return end
-  local mask=cover(x,y,z)
-  if mask>0 then return z,mask end
+  local mask,dirt=cover(x,y,z)
+  if mask>0 then return z,mask,dirt end
+end
+
+-- A collision hull cannot describe individual branches. Follow the
+-- parent's existing opacity cutouts, with a saturating snow load: a
+-- metre on the ground mustn't produce metre-thick boxes on leaves.
+local canopy,scan,nextScan,index,weight={},nil,0,1,-1
+local function adjust(name,nature,restore)
+  local old=canopy[name]
+  local kind=nature.getKind(name)
+  if kind~='leaf' and kind~='bark' then return end
+  local layer=nature.snowBase(name)
+  if not layer then return end
+  local m=scenetree.findObject(name)
+  if not m or not m.getField or not m.reload then return end
+  local mapName=m:getField('opacityDetailMap',layer)
+  if not mapName or not mapName:lower():find('snowweather',1,true) then return end
+  local id=m:getId()
+  local value=tonumber(m:getField('opacityFactor',layer))
+  local pattern=tonumber(m:getField('detailOpacityMapStrength',layer))
+  if not value or not pattern then return end
+  local ours=old and old.id==id and old.layer==layer and abs(value-old.v)<.0001 and abs(pattern-old.p)<.0001
+  local v,p
+  if restore then
+    if not ours then return end
+    v,p=old.value,old.pattern
+  else
+    if not ours then old={id=id,layer=layer,value=value,pattern=pattern} end
+    local leaf=kind=='leaf'
+    v=min(1,(leaf and .56 or .31)+weight*(leaf and .48 or .42))
+    p=max(.10,(leaf and .83 or .97)-weight*(leaf and .76 or .58))
+    old.v,old.p=v,p
+    canopy[name]=old
+  end
+  if abs(v-value)+abs(p-pattern)<.0001 then return end
+  m:setField('opacityFactor',layer,tostring(v))
+  m:setField('detailOpacityMapStrength',layer,tostring(p))
+  if m.flush then m:flush() end
+  m:reload()
+  return true
+end
+function M.resetCanopy()
+  for name in pairs(canopy) do pcall(adjust,name,snowWeather_nature,true) end
+  canopy,scan,nextScan,index,weight={},nil,0,1,-1
+end
+function M.updateCanopy(depth,dt)
+  local nature=snowWeather_nature
+  if not (nature and nature.snowBase and nature.getKind) then return end
+  nextScan=nextScan-(dt or 0)
+  if not scan and nextScan<=0 then
+    nextScan=14
+    local s=require('snowWeather/settings').values
+    local snow=s.snowfall and (tonumber(s.intensity) or .5) or 0
+    weight=math.floor(10*min(1,.79*(1-math.exp(-depth*5))+.24*snow)+.5)*.1
+    scan,index=scenetree.findClassObjects('Material') or {},1
+  end
+  if not scan then return end
+  -- At most one reload per frame. Never touch the file, the foliage
+  -- texture itself, a hidden layer or the parent's settings.
+  for _=1,48 do
+    local name=scan[index]
+    if not name then scan=nil nextScan=14 break end
+    index=index+1
+    local ok,changed=pcall(adjust,name,nature,false)
+    if ok and changed then break end
+  end
 end
 return M
