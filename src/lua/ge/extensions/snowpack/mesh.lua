@@ -22,6 +22,12 @@ local uploadDelay = 2
 local triangles=0
 local priorX,priorY,still
 local depth, builds, live, material, hiddenFrames = 0, 0, 0, MAT, 0
+-- Window lead in metres along the direction of travel. The fine window is
+-- laid out around this point instead of the car's own position.
+local leadX,leadY,leadAge,leadDirX,leadDirY = nil, nil, 0, 1, 0
+-- Last accepted window centre and its lead, for the hysteresis guard.
+local anchorX,anchorY,anchorLeadX,anchorLeadY = nil, nil, nil, nil
+local urgent = 0
 local allocations = {}
 
 local function makeMaterial(name,color)
@@ -55,6 +61,8 @@ function M.reset(release)
   surface.resetCanopy()
   triangles=0
   priorX,priorY,still=nil,nil,0
+  leadX,leadY,leadAge,urgent=nil,nil,0,0
+  anchorX,anchorY,anchorLeadX,anchorLeadY=nil,nil,nil,nil
   farLive=0
   deleteObject(GROUP)
   hiddenFrames = 0
@@ -116,12 +124,12 @@ function M.confirm(x,y,h)
   end
 end
 
-function M.start(metres, road, range)
+function M.start(metres, road, metresRange)
   M.reset(false)
   surface.prepare(road)
   ensureMaterial()
   depth = metres
-  viewRange=range or 190
+  viewRange=metresRange or 190
   distant.start(depth,material,stage,drop,viewRange)
   group = createObject('SimGroup')
   group:registerObject(GROUP)
@@ -422,6 +430,23 @@ local function locate(x, current)
   return floor(q)
 end
 
+-- A frame rate independent lead. The window has to be laid out ahead of
+-- the car, because a stamp only exists after its tile has been built. At
+-- 120 km/h and 15 FPS the car covers 2.2 m between two frames; without a
+-- lead the new rut is always one tile late. The cap keeps the extra
+-- sampling work small and the ramp avoids a jump when a drive starts.
+local function lead(x,y,dt,fast)
+  local speed = dt and dt > 0 and sqrt(((x-(priorX or x))^2+(y-(priorY or y))^2)) or 0
+  if speed > 0.004 then
+    leadDirX,leadDirY = (x-(priorX or x))/speed, (y-(priorY or y))/speed
+  end
+  leadAge = speed > 0.004 and 0 or min(1, leadAge + (dt or 0))
+  local fade = fast and 0.35 or 1
+  local amount = min(8, 0.45*speed) * (1 - field.smooth(leadAge)) * fade
+  leadX, leadY = x + leadDirX*amount, y + leadDirY*amount
+  return leadX, leadY
+end
+
 local function retire(t)
   -- A departing track is covered by its broad block again after its upload.
   -- Leave its last complete mesh standing until that point.
@@ -496,8 +521,21 @@ local function updateRemote(px,py,pz)
   return true
 end
 
-local function move(px,py,pz)
-  local cx,cy=locate(px,centreX),locate(py,centreY)
+local function move(px,py,pz,fx,fy)
+  fx,fy=fx or px,fy or py
+  local nx,ny=locate(px,centreX),locate(py,centreY)
+  -- Do not let a small change in the lead rebuild the window. Accept a new
+  -- centre only once the lead has moved most of a tile away from the one
+  -- the current window was laid out for.
+  if nx~=centreX or ny~=centreY then
+    if centreX and anchorX==nx and anchorY==ny and anchorLeadX and
+        (px-anchorLeadX)^2+(py-anchorLeadY)^2 < 0.55*0.55*size*size then
+      nx,ny=centreX,centreY
+    else
+      anchorX,anchorY,anchorLeadX,anchorLeadY=nx,ny,px,py
+    end
+  end
+  local cx,cy=nx,ny
   if centreX==cx and centreY==cy then return end
   centreX,centreY=cx,cy
   local limit=min(120,viewRange*.62)
@@ -568,6 +606,7 @@ end
 
 function M.update(px,py,pz,dirty,dt,sim)
   if not group then return end
+  if field.touched() then urgent=urgent+1 end
   if hiddenFrames>0 then
     hiddenFrames=hiddenFrames-1
     if hiddenFrames>0 then return end
@@ -581,7 +620,10 @@ function M.update(px,py,pz,dirty,dt,sim)
   priorX,priorY=px,py
   slow=((dt or 0)>.024 or fast) and 14 or max(0,slow-1)
   publish()
-  move(px,py,pz)
+  local lx,ly = lead(px,py,dt,fast)
+  -- Background detail and the far grid stay centred on the car. Only the
+  -- fine window follows the lead, so the lead costs no extra far blocks.
+  move(lx,ly,pz,px,py)
   for k in pairs(dirty) do
     local t=tiles[k]
     if t then t.dirty,t.stamped=true,true
@@ -610,6 +652,19 @@ function M.update(px,py,pz,dirty,dt,sim)
     refresh(nextTile,px,py,pz)
     best=best+1
   end
+  -- Contact, blade and body changes ask for the fine surface in the same
+  -- frame. The loop above already lifted the stamped tiles to the front of
+  -- the queue; one more upload here makes the cut appear in the current
+  -- frame even at 10 FPS, so a fast car never drags its rut behind it.
+  if urgent>0 and best>0 then
+    local follow
+    for _,t in pairs(tiles) do
+      if t.due and t.mesh and not t.blank and not t.follow and t.stamped and
+          (not follow or t.priority<follow.priority) then follow=t end
+    end
+    if follow then refresh(follow,px,py,pz) best=best+1 end
+    urgent=0
+  end
   -- A single extra upload on slow frames is reserved for the nearest
   -- blocked contact. Do not double the work for the whole grid.
   if (dt or 0)>.04 and best<4 then
@@ -637,7 +692,9 @@ function M.update(px,py,pz,dirty,dt,sim)
       end
     end
   end
-  distant.update(px,py,pz,centreX,centreY,frame,best>=3 or slow>0)
+  -- Without any lead point (a stationary or teleporting car) the far grid
+  -- simply follows the car itself.
+  distant.update(fx or px,fy or py,pz,centreX,centreY,frame,best>=3 or slow>0)
 end
 
 function M.stats()
