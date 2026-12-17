@@ -276,6 +276,22 @@ vd.nodes[43].pos.y,vd.nodes[44].pos.y,vd.nodes[45].pos.y=-1.81,-1.81,-1.81
 prime()
 assert(coat(40)>initial+.01,'windscreen did not drain to hood')
 m.reset()
+-- A large first triangle used to consume the entire 26-patch bonnet budget.
+-- Two equal halves should receive equal shares, even when listed in order.
+panelNode(50,0,-2.25,.65) panelNode(51,0,-.55,.65)
+panelNode(52,-1.35,-1.3,.65) panelNode(53,1.35,-1.3,.65)
+vd.triangles={
+  {id1=50,id2=51,id3=52,group='mock_hood'},
+  {id1=50,id2=51,id3=53,group='mock_hood'}
+}
+prime()
+assert(#meshes==1 and #meshes[1].vertices==26*21,'bonnet budget changed')
+local left=0
+for i=1,#meshes[1].vertices,21 do
+  if meshes[1].vertices[i].x<0 then left=left+1 end
+end
+assert(left==13,'uneven bonnet coverage: '..left..' of 26 on left')
+m.reset()
 speed=10
 cfg.tyreSnow=true
 v.getNodePosition=function() error("stale mock node") end
