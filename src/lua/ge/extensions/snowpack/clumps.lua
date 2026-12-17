@@ -535,18 +535,22 @@ function M.sweep(packet,heights)
   local vx,vy=tonumber(packet.vx) or 0,tonumber(packet.vy) or 0
   local speed=vx*(tonumber(packet.fx) or 0)+vy*(tonumber(packet.fy) or 0)
   if not (speed>=.4 and speed<500) then return end
-  local peak,gain=-math.huge,0
+  -- `heights` is the surface the body was supported by, not a node height:
+  -- it is only filled for nodes the snow actually touched. Comparing it with
+  -- the node's own z would nearly always come out negative.
+  local peak,gain,found=-math.huge,0,false
   for i=1,#packet,4 do
     local id=packet[i]
     local h=heights[id]
-    if h and id>=0 and h>packet[i+3]+.025 then
+    if h and id>=0 then
+      found=true
       peak=max(peak,h)
-      gain=max(gain,min(12,speed)*min(1,(h-packet[i+3])*3))
+      gain=max(gain,min(12,speed)*min(1,.35+max(0,h-packet[i+3])*2))
     end
   end
   waveZ,waveAge,waveGain=peak+min(.22,.0012*speed*speed),0,gain
   -- The shove is the same event seen from outside the ground lattice.
-  if gain>0 and peak>-math.huge then
+  if found and gain>0 then
     shove.at,shove.age,shove.gain=core_clock and core_clock() or os.clock(),0,gain
     local hx,hy=tonumber(packet.hx),tonumber(packet.hy)
     if hx and hy and hx*hx+hy*hy>.25 then
