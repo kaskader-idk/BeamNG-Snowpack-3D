@@ -138,7 +138,7 @@ end
 
 -- Sweep a tyre or body footprint along a measured segment in lattice units.
 -- Neighbouring tiles both store their common edge, including negative coords.
-local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cutB, transport, maxSpan, thickA, thickB, light)
+local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cutB, transport, maxSpan, thickA, thickB, light, size, lateral)
   thickA, thickB = thickA or 1, thickB or thickA or 1
   ax, ay, bx, by = ax / STEP, ay / STEP, bx / STEP, by / STEP
   local dx, dy, dz = bx - ax, by - ay, bz - az
@@ -159,6 +159,22 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
   local crown = transport and min(1.35,(blade and .38 or .31)/max(.01,nominal or thickB))
   local lift = not cutA and width*imprint/(2*shoulder*STEP*1.4)
   local reach = r + shoulder
+  -- A vehicle pushes a wave ahead of its whole front, not just ahead of one
+  -- tyre, and throws most of it out to the sides. `size` is the half width
+  -- of the body in metres, `lateral` how much of the displaced snow goes
+  -- sideways instead of straight ahead.
+  local lead = not cutA and inv > 0 and width < .45
+  local crownCap = 0
+  if lead then
+    local body = max(0, size or 1.1)
+    local ahead = min(1.8, max(.6, body * .45))
+    shoulder = shoulder + (ahead / STEP - shoulder) * .8
+    -- The crest is as high as the snow is deep in front of the car: that is
+    -- what a real bumper ploughs up. Never more than a hand and a half.
+    local snow = clamp(thickA or 1, 0, 1.6)
+    crownCap = min(.42, .16 + .20 * snow) * (1 - .45 * (lateral or .7))
+    lift = width * imprint / (2 * shoulder * STEP * 1.4) * (1 - (lateral or .7))
+  end
   local removed, placed, slope, span = 0, 0
   -- Restrict long diagonal sweeps to the strip around the contact path.
   if abs(dy) > reach then
@@ -224,7 +240,7 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
               -- ceiling in metres from the cut per metre of travel and
               -- both shoulders. The exact budget is applied after sampling.
               local thick=thickA+(thickB-thickA)*s
-              local cap=min(.34,max(.12,lift*thick))
+              local cap=min(crownCap>0 and crownCap or .34,max(.12,lift*thick))
               local peak=min(height*imprint,cap/max(.001,thick))
               nextHeight=max(old,peak*profile*(2-profile))
             end
@@ -245,9 +261,9 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
   end
   return removed * STEP * STEP, placed * STEP * STEP
 end
-function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,light,thickA,thickB)
+function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,light,thickA,thickB,size,lateral)
   M.beginTransfer(thickA)
-  local removed,placed=sweep(ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan,thickA,thickB,light)
+  local removed,placed=sweep(ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan,thickA,thickB,light,size,lateral)
   -- A turn on a pre-cut track can expose fresh shoulders with little
   -- powder left to move. Limit every deposit, including tile-edge copies,
   -- to the material actually lifted by this pass.
