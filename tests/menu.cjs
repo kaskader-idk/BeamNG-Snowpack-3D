@@ -25,8 +25,15 @@ function runTest(source){
   label.attrs['data-v-xx']=''
   const panel={querySelectorAll:sel=>[other,label]}, doc={getElementsByClassName:sel=>panels,createElement:type=>new Node(type)}
   const useBridge=()=>({api:{engineLua(txt,cb){messages.push(txt);callbacks.push(cb)}}})
-  const lib = Function('document','useBridge','setInterval','clearInterval', source.replace(/^import .*/m,'').replace(/^export /gm,'')+'\nreturn {onLoad,onUnload}')(
-    doc,useBridge,callback=>{clock.add(callback);return callback},callback=>clock.delete(callback))
+  const switches = new Map(), BngSwitch = Symbol("BngSwitch")
+  const h=(component,props)=>({component,props})
+  const render=(vnode,el)=>{
+    if (!vnode) return switches.delete(el)
+    assert(vnode.component===BngSwitch && vnode.props.role==="switch","native switch")
+    switches.set(el,vnode.props)
+  }
+  const lib = Function('document','useBridge','h','render','BngSwitch','setInterval','clearInterval', source.replace(/^import .*/gm,'').replace(/^export /gm,'')+'\nreturn {onLoad,onUnload}')(
+    doc,useBridge,h,render,BngSwitch,callback=>{clock.add(callback);return callback},callback=>clock.delete(callback))
   lib.onLoad();check();assert(!messages.length,'no menu no GE calls')
   panels.push(panel);check()
   assert(connected.size===5,'five rows')
@@ -34,6 +41,7 @@ function runTest(source){
   assert(caption.nodes[0].attrs['data-v-xx']==='','scoped label')
   assert(slider.min==='0'&&slider.max==='100'&&slider.step==='1'&&slider.type==='range','range')
   assert(slider.disabled,'wait before init')
+  assert(switches.size===3 && [...switches.values()].every(s=>s.disabled),"switches wait for settings")
   const options={depth:0,current:0,ploughed:false,growth:false,ai:false,rate:30}
   tick(options);assert(!slider.disabled&&slider.valueAsNumber===0,'0 accepted')
   check();tick(15);assert(slider.valueAsNumber===15,'changed parent')
@@ -47,8 +55,10 @@ function runTest(source){
   const [plough,ai,growth,rate]=[...connected].slice(1).map(x=>x.nodes[1])
   assert(rate.disabled && rate.value==="30","hidden rate")
   for (const [k,e] of [["ploughed",plough],["ai",ai],["growth",growth]]){
-    e.checked=true
-    e.events.change()
+    const sw=switches.get(e)
+    assert(!sw.disabled && !sw.modelValue && sw["aria-label"],"initial "+k)
+    sw.onChange(true)
+    assert(switches.get(e)["aria-checked"]==="true","immediate "+k)
     assert(messages.at(-1).includes('setOption("'+k+'",true)'),"toggle "+k)
     options[k]=true
     tick({...options,depth:100,current:102})
@@ -59,12 +69,20 @@ function runTest(source){
   rate.events.change()
   assert(messages.at(-1).endsWith('setOption("rate",42)'),"rate release")
   tick({...options,depth:100,rate:42})
+  const stable=switches.get(ai)
+  check();tick({...options,depth:100,rate:42})
+  assert(stable===switches.get(ai),"no render on unchanged poll")
+  switches.get(growth).onChange(false)
+  assert(messages.at(-1).endsWith('setOption("growth",false)'),"switch off")
+  tick({...options,growth:false})
+  assert(rate.disabled && !switches.get(growth).modelValue,"growth off hides rate")
   row.remove();panels.pop();check()
+  assert(!switches.size,"unmount switches")
   panels.push(panel);check();tick(100)
   assert(connected.size===5&&[...connected][0].nodes[1].valueAsNumber===100,'remount')
   lib.onLoad();assert(connected.size===5&&clock.size===1,'reload')
   lib.onUnload();tick(50)
-  assert(!connected.size&&!clock.size,'cleanup')
-  return 'PASS absent panel, range 0..100, presets, scoped CSS, stale callback, one write/85 edits, remount, reload, unload'
+  assert(!connected.size&&!clock.size&&!switches.size,'cleanup')
+  return 'PASS native switches, growth on/off, stable polling, range 0..100, presets, scoped CSS, stale callback, one write/85 edits, remount, reload, unload'
 }
 console.log(runTest(source))
