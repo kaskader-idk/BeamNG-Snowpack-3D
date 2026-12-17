@@ -55,6 +55,8 @@ for i=0,10 do
   if i>0 then near(light[7],.92) near(heavy[7],.04) end
 end
 near(at(-2,0),-.08) near(at(2,0),-.96)
+local _,rut=b.receive({7,2,0,.01,spring=1},1,dirty,1.1,3)
+near(rut[7],.04)
 note("Support heights with test spring 1 and 0, %.0f cm / %.0f cm",(1+at(-2,0))*100,(1+at(2,0))*100)
 volume()
 reset()

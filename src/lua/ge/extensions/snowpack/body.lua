@@ -268,8 +268,12 @@ function M.receive(packet, depth, dirty, simClock, vehicleId)
         local change = field.displacement(x,y,h)
         if id>=0 then cut=min(cut,1-.92*spring) end
         local top=h+thick*(1+change)
-        if id>=0 and spring>0 then top=max(top,h+thick*spring*.92) end
-        if z<=top+.05 then support[id]=top end
+        -- Limit how deeply a light prop cuts fresh powder, but always
+        -- support it at the actual surface left by earlier passes.
+        -- Send the surface before impact for falling props. The vehicle
+        -- applies force only once its live node is below the surface.
+        local lead=spring>0 and .30 or .05
+        if z<=top+lead then support[id]=top end
         local old = paths[id]
         local dist2 = old and (x-old.x)^2+(y-old.y)^2 or 0
         if old then

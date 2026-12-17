@@ -7,6 +7,7 @@ local field=require("snowpack/field")
 local m=dofile("src/lua/vehicle/extensions/snowpackWheels.lua")
 local nodes,kg,friction,baseSlide={}, {},{},{}
 local pos,vel,force,clock=vec3(),vec3(),vec3(),0
+local impulse=0
 local reports,last,bodyReports,bodyPacket=0,nil,0,nil
 local function add(id,x,y,z,mass)
   nodes[id]={cid=id,pos=vec3(x,y,z),frictionCoef=1.2,slidingFrictionCoef=.95}
@@ -23,7 +24,11 @@ obj={
   queueGameEngineLua=function(_,s) assert(loadstring(s))() end,
   getNodeFrictionCoef=function(_,id) return friction[id] end,
   setNodeFrictionSlidingCoefs=function(_,id,x,y) friction[id]=x baseSlide[id]=y end,
-  applyForceVectorTime=function(_,id,f,dt) assert(dt<=.055 and f:length()<100000) force=force+f end
+  applyForceVectorTime=function(_,id,f,dt)
+    assert(dt<=.125 and f:length()<100000)
+    force=force+f
+    impulse=impulse+f.z*dt
+  end
 }
 local w
 snowpackLayer={
@@ -53,16 +58,17 @@ local function step(dt)
   m.updateGFX(dt)
   clock=clock+dt
 end
-local function fall(mass,wid)
+local function fall(mass,wid,fps)
   reset()
   wheels=nil
   for i=0,3 do add(i,i%2==0 and -wid or wid,i<2 and -wid or wid,0,mass*.25) end
   pos=vec3(0,0,.8)
   m.setActive(true,true,true)
-  local dt=1/60
-  for i=1,240 do
+  local dt=1/(fps or 60)
+  for i=1,4/dt do
+    impulse=0
     step(dt)
-    vel.z=vel.z+dt*(force.z/mass-9.81)
+    vel.z=vel.z+impulse/mass-dt*9.81
     pos.z=pos.z+dt*vel.z
     if pos.z<=0 then pos.z,vel.z=0,0 end
     assert(pos.z<1.1 and vel.z<4)
@@ -72,6 +78,10 @@ end
 local plate,spring=fall(15,.5)
 local rock=fall(300,.15)
 assert(plate>.40 and plate<.61 and spring>.8 and rock<.05,plate..'/'..rock)
+for _,fps in ipairs({8,12,15,30}) do
+  local z=fall(15,.5,fps)
+  assert(math.abs(z-plate)<.025 and fall(300,.15,fps)<.05,fps..' FPS at '..z)
+end
 reset()
 add(0,-.1,0,.35,20) add(1,.1,0,.35,20)
 add(2,0,0,0,5) add(3,.1,0,0,5)

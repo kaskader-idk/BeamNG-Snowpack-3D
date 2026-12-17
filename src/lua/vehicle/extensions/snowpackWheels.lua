@@ -291,8 +291,13 @@ function M.support(heights)
 end
 
 local function supportForces(dt)
+  local fresh=supportAge<timeout
   supportAge=supportAge+dt
-  if supportAge>timeout or not next(supports) then return end
+  if not fresh or not next(supports) then return end
+  -- Cover slow graphics ticks for broad, light props. Keep the original
+  -- short impulse for chassis nodes and never extrapolate across a stall.
+  local floating=spring and spring>0
+  local duration=min(dt,floating and .125 or .055)
   local z=obj:getPosition().z
   local vel=obj:getVelocity()
   local reference=mass/#underside
@@ -311,9 +316,15 @@ local function supportForces(dt)
       end
       -- Soft compressive spring with vertical damping. A heavy point load
       -- crushes the snow, a broad light panel can settle on the top.
-      local up=max(0,min(lift,300*dz-23*u.z,150*nodeMass[id]/reference))
+      local push=300*dz-23*u.z
+      if floating then
+        -- Implicit spring and damper, including gravity at equilibrium.
+        local damp=11+110*duration
+        push=9.81+(110*(dz-.033)-damp*u.z)/(1+damp*duration)
+      end
+      local up=max(0,min(lift,push,150*nodeMass[id]/reference))
       if finite(fx) and finite(fy) and finite(up) then
-        obj:applyForceVectorTime(id,vec3(fx,fy,up)*reference,min(dt,.055))
+        obj:applyForceVectorTime(id,vec3(fx,fy,up)*reference,duration)
       end
     end
   end
