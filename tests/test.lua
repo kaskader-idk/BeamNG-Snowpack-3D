@@ -1,4 +1,13 @@
+-- Lua 5.1 kennt kein ffi, das BeamNG-mathlib braucht aber vec3/quat.
+-- Ohne ffi nimmt es seinen reinen Lua-Weg. Lua merkt sich einen
+-- Fehlversuch, deshalb liefert require('ffi') nur waehrend des Ladens nil.
+local plainRequire=require
+require=function(name)
+  if name=='ffi' then return nil end
+  return plainRequire(name)
+end
 dofile(assert(os.getenv("BEAMNG_HOME"),"Set BEAMNG_HOME").."/lua/common/mathlib.lua")
+require=plainRequire
 local vel = vec3(3,-4,2)
 local nodes = {
   [0] = vec3(-0.2,0,0.4), [1] = vec3(0.2,0,0.4), [2] = vec3(-0.135,0.02,0.03),

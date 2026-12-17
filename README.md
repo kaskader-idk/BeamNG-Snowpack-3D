@@ -25,10 +25,11 @@ Die Erweiterung speichert die eigenen Optionen in `settings/snowpack3D.json` im 
 
 ## Was simuliert wird
 
-- Reifenkontakt, Radlast, Reifenbreite und Schlupf beeinflussen Rillen und Widerstand. Auf trocken gemeldeten, aber sichtbar verschneiten Flächen korrigiert die Erweiterung nach Möglichkeit die Reifenhaftung. Bereits geänderte Reibwerte haben Vorrang.
+- Reifenkontakt, Radlast, Reifenbreite und Schlupf beeinflussen Rillen und Widerstand. Liegt ein Rad auf einer Feder und damit leichter auf als sonst, gräbt es nicht tiefer als der Schnee, in dem es steht: Der verdrängte Schnee wird als Wall neben der Spur abgelegt, statt unter dem Reifen zu verschwinden. Auf trocken gemeldeten, aber sichtbar verschneiten Flächen korrigiert die Erweiterung nach Möglichkeit die Reifenhaftung. Bereits geänderte Reibwerte haben Vorrang.
 - Bis zu 40 tiefe JBeam-Punkte bilden Schild, Schweller und Unterboden ab. Das bewegte Schild schiebt einen Teil des Schnees vor sich her und verteilt ihn nach außen. Der Rest verdichtet sich. Die Volumenbilanz ist eine Näherung, vor allem bei wechselnder Schneehöhe.
 - Für dynamische Objekte schätzt die Erweiterung die Auflagefläche und begrenzt die Stützkräfte. Die Karte behält ihre feste Kollisionsfläche. Die Tragwirkung hängt von Masse, Geometrie, Geschwindigkeit und verfügbaren Knoten ab. Statische Kartenobjekte bewegen sich nicht.
 - Tiefschnee und Spritzschnee können Front, Haube, untere Scheibenkante, Schweller und Räder bedecken. Die Ablagerungen folgen passenden JBeam-Gruppen und nehmen bei Fahrt und Schmelze ab. Eine durchgehende Oberfläche auf allen Fahrzeugmods lässt sich nicht garantieren.
+- Die feine Oberfläche folgt dem Auto mit einem Vorhalt in Fahrtrichtung (bis 8 m, abhängig von der Geschwindigkeit), damit die Spur auch bei 120 km/h und niedriger Bildrate nicht hinterherhängt. Ein Kontakt löst den Neuaufbau im selben Bild aus, höchstens eine Fläche pro Bild zusätzlich. Die grobe Umgebung und der weite Ring bleiben auf das Auto zentriert.
 - Die Oberfläche wird im Umkreis von etwa 190 m um das Auto und bei Bedarf an der freien Kamera aufgebaut. In der Ferne bleibt die winterliche Darstellung der Grundmod. Brücken, schmale Überhänge und Dachkanten werden über die Kartenkollision geschätzt. Auf Bäumen wird die vorhandene Schneeschicht von Blättern und Rinde angepasst. Einzelne Äste haben keine eigene Lastsimulation.
 
 ## Leistung und Fehlersuche
