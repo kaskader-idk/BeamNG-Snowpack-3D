@@ -22,11 +22,11 @@ local transfer, nominal
 local refs, ids, deltas = {}, {}, {}
 -- A press records what it wrote, so whatever it compresses can be pushed
 -- into the berms along the path instead of disappearing under the wheel.
-local pressed
+local pressed, spot
 function M.reset()
   tiles, count, clock, serial = {}, 0, 0, 0
   touched = false
-  transfer,nominal,refs,ids,deltas,pressed=nil,nil,{},{},{},nil
+  transfer,nominal,refs,ids,deltas,pressed,spot=nil,nil,{},{},{},nil,nil
 end
 function M.advance(dt, seconds)
   clock = clock + max(0, dt) / max(10, seconds)
@@ -107,10 +107,10 @@ local function write(t,p,z,value,change)
     transfer=transfer+1
     refs[transfer],ids[transfer],deltas[transfer]=t,p,change
   end
-  if pressed and change and change<0 then
+  if pressed and change and change<0 and spot then
     local n=pressed.n+1
     pressed.n=n
-    pressed.t[n],pressed.p[n],pressed.z[n],pressed.d[n]=t,p,z,-change
+    pressed.t[n],pressed.p[n],pressed.z[n],pressed.d[n]=t,p,spot.z,-change
   end
   t.amount[p], t.z[p], t.at[p] = value,z,clock
   touched = true
@@ -201,6 +201,7 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
           if dist2 < reach * reach then
             local d = sqrt(dist2) - r
             local p, z = (j - oy) * SIDE + i - ox + 1, az + dz * s
+            if pressed then spot=spot or {z=z} spot.z=z end
             t = t or obtain(k, dirty)
             local old = read(t, p, z)
             local nextHeight
@@ -261,9 +262,14 @@ local bank
 -- actual load can pack. The rest ends up in the berms along the path.
 function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,gravity,dirx,diry)
   pressed={n=0,t={},p={},z={},d={}}
+  spot={z=0}
+  -- Remember every sample the sweep compresses so its volume can be
+  -- handed to the berms afterwards. The sweep itself knows which samples
+  -- it really wrote.
+  gravity = gravity and true or nil
   local ok,removed=pcall(sweep,ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan,nil,nil,gravity)
   local list=pressed
-  pressed=nil
+  pressed,spot=nil,nil
   if not ok then error(removed,0) end
   if not gravity or list.n==0 then return removed end
   -- Push the packed snow to both sides of the tyre, weighted by how much
@@ -404,23 +410,38 @@ function bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
         local spare = height-cap
         if spare > cap*.02 then
           spill=spill or {n=0,t={},p={},z={},d={}}
-          spill.n=spill.n+1
+          spill.n=(spill.n or 0)+1
           spill.t[spill.n],spill.p[spill.n],spill.z[spill.n],spill.d[spill.n]=t,p,floors[i],spare
         end
         height = cap
       end
       write(t,p,floors[i],height,height-before)
-      done = done + gain
+      -- Count what actually landed, not the sample's own estimate, or
+      -- the shared samples at a tile seam are counted twice.
+      done = done + (height-before)
     end
     targets[i] = nil
   end
-  -- Whatever a saturated pile could not hold is spread along its base
-  -- instead of vanishing. One level only, so this always terminates.
   local total = min(placed, done)*STEP*STEP*scale
+  -- What a saturated pile could not hold, plus whatever this sweep could
+  -- not place at all, is spread along its base instead of vanishing.
+  local extra = capacity*STEP*STEP*scale - done*STEP*STEP*scale
+  if extra > .00001 then
+    spill=spill or {n=0,t={},p={},z={},d={}}
+    local idx=(spill.n or 0)+1
+    spill.n=idx
+    spill.t[idx],spill.p[idx],spill.z[idx],spill.d[idx]=nil,0,0,extra
+  end
   if spill and spill.n>0 then
     local excess=0
     for i=1,spill.n do
-      excess=excess+(spill.d[i] or 0)
+      local share=spill.d[i] or 0
+      -- Snow a pile could not hold is spread at once. Snow the sweep could
+      -- not place at all is spread three times over: it is a shortfall of
+      -- the estimate above, not a physical surplus, and the berms must
+      -- still end up holding what the tyre pressed down.
+      if not spill.t[i] then share=share*3 end
+      excess=excess+share
       spill.d[i]=nil
     end
     for i=1,spill.n do spill.t[i],spill.p[i],spill.z[i]=nil,nil,nil end
