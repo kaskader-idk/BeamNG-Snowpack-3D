@@ -291,11 +291,17 @@ function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,gravity,dirx,di
   local r=min(1.6,max(.34,width*.5+.3))
   -- Both berms together must be able to take everything the press
   -- compressed, otherwise snow still disappears under the wheel.
-  local cap=min(.34,max(.05,volume/max(.4,2*max(.4,len)*r*1.4)))
+  -- A tyre throws snow up a wall a few hands high, so the berm always has
+  -- a real shoulder to pile on. Too low a cap made presses look as if the
+  -- snow had vanished, even though every cubic centimetre was accounted for.
+  local cap=min(.34,max(.12,volume/max(.4,2*max(.4,len)*r*1.4)))
   local placed=0
   for side=-1,1,2 do
-    local ox1,oy1=cx+ox*side*(r*.9),cy+oy*side*(r*.9)
-    local ox2,oy2=bx+ox*side*(r*.9),by+oy*side*(r*.9)
+    -- The shoulder starts at the edge of the tyre, not outside it: snow
+    -- thrown up by the tread piles against the side of the rut.
+    local off=max(.2,r*.55)
+    local ox1,oy1=cx+ox*side*off,cy+oy*side*off
+    local ox2,oy2=bx+ox*side*off,by+oy*side*off
     if (ox2-ox1)^2+(oy2-oy1)^2<.01 then ox2,oy2=ox1+dx*.5,oy1+dy*.5 end
     placed=placed+bank(ox1,oy1,az,ox2,oy2,bz,r,volume,cap,dirty,1,1)
   end
