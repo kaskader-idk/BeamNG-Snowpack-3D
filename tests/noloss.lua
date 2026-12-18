@@ -111,6 +111,27 @@ local m,p,s=volume()
 near(s,expected)
 assert(m>0 and p>0 and s>0)
 
+-- Flotation tyres span the axle at rest. The leading edge is only
+-- about a hand's breadth ahead, even at 1.5 m tread width.
+reset()
+local function wide(ax,ay,bx,by,sink,prev,fx,fy)
+  return f.press(ax,ay,0,bx,by,0,1.5,3400,0,dirty,5,false,1,1,nil,sink,prev,fx,fy)
+end
+local wc,wb=wide(0,0,0,0,.26,nil,1,0)
+assert(wc>wb and wb>0)
+near(at(0,.64),-.26)
+assert(at(.32,0)>=0)
+local repeatCut,repeatBank=wide(0,0,0,0,.26,nil,1,0)
+near(repeatCut,0) near(repeatBank,0)
+wide(0,0,-4,0,.50,.26,1,0)
+near(at(-2,0),-.38)
+assert(at(-2,.88)>0)
+wide(-4,0,-4,-1,.50,nil,0,1)
+wide(-4,-1,-1,2,.48,.5,.707,.707)
+wide(-1,2,-1,4,.48,nil,1,0)
+local wcut,wbank,wpacked=volume()
+assert(wcut>wbank and wpacked>0 and wbank>.12*wcut)
+
 -- A fully buried underbody can compact the entire cut without a bank.
 reset()
 f.beginTransfer(1)

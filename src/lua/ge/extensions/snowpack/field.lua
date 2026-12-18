@@ -204,9 +204,24 @@ function M.looseness(x,y,z)
   return clamp(1+value)/(1+.35*packed*max(0,1-(clock-t.at[i])))
 end
 
+-- Reuse the bank buffer. Commit positive changes only once the swept
+-- volume is known, so a parked wheel cannot wake or refresh a whole rim
+-- of neighbouring cells when there is no more powder to move.
+local targets, indices, gains, levels, floors = {}, {}, {}, {}, {}
+local function deposit(n,scale)
+  for i=1,n do
+    local t,p = targets[i],indices[i]
+    if scale>0 then
+      local change=gains[i]*scale
+      write(t,p,floors[i],levels[i]+change,change)
+    end
+    targets[i] = nil
+  end
+end
+
 -- Sweep a tyre or body footprint along a measured segment in lattice units.
 -- Neighbouring tiles both store their common edge, including negative coords.
-local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cutB, transport, maxSpan, thickA, thickB, light)
+local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cutB, transport, maxSpan, thickA, thickB, light, sink, sinkA, fx, fy)
   thickA, thickB = thickA or 1, thickB or thickA or 1
   ax, ay, bx, by = ax / STEP, ay / STEP, bx / STEP, by / STEP
   local dx, dy, dz = bx - ax, by - ay, bz - az
@@ -216,20 +231,43 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
     cutA, thickA = cutB, thickB
   end
   local inv = len2 > 0.001 and 1 / len2 or 0
-  if cutB and inv == 0 then cutA, az, thickA = cutB, bz, thickB end
-  width = min(0.7, max(0.11, width))
+  if inv == 0 and (cutB or sink) then cutA, az, thickA = cutB, bz, thickB end
+  width = min(sink and 1.5 or 0.7, max(0.11, width))
   local spin = clamp((abs(slip) - 0.6) / 5)
   local pressure = clamp(load / (width * 24000))
   local imprint = 0.43 + 0.41 * sqrt(pressure) + 0.14 * spin
   if light then imprint = .05 + .22 * sqrt(pressure) end
   local r = width * 0.5 / STEP + spin * 0.44
   local shoulder = transport and (.6+(blade and 7 or 3.4)*min(1.2,max(thickA,thickB))) or cutA and 2.45 or 1.65 + 0.8 * spin
+  local half, ux, uy, axleTravel, inverseTravel, sideRise
+  if sink then
+    sink=clamp(sink)
+    sinkA=inv>0 and clamp(sinkA or sink) or sink
+    -- A 1.5 m tyre is wide across its axle, not 1.5 m long. Sweep a
+    -- short rounded contact patch even when backing up or drifting.
+    -- Without a wheel heading use travel direction on a moving segment.
+    if r>1.5 then
+      if not fx or not fy or fx*fx+fy*fy<1e-6 then fx,fy=dx,dy end
+      local len=sqrt(fx*fx+fy*fy)
+      if len>.001 then
+        half,ux,uy=r-1.5,-fy/len,fx/len
+        axleTravel=dx*ux+dy*uy
+        local forward=dx*uy-dy*ux
+        if abs(forward)>.0001 then inverseTravel=1/forward end
+      end
+    end
+    -- Broaden the banks with tread width. The rounded cross section
+    -- integrates to 0.8 of its span on each side. Aim for 40% of the
+    -- cut at rolling speed, with more loose spray from a spinning tyre.
+    shoulder=shoulder+2.5*max(0,width-.28)
+    sideRise=width*((inv>0 and .4 or .18)+.12*spin)/(1.6*(shoulder-.4)*STEP)
+  end
   local crown = transport and min(1.35,(blade and .38 or .31)/max(.01,nominal or thickB))
   local lift = not cutA and width*imprint/(2*shoulder*STEP*1.4)
   local reach = r + shoulder
   -- The chassis wave is handled by body.moveGroup. Match the tyre
   -- kernel to its actual sampling radius so the outer edge falls to zero.
-  local removed, placed, slope, span = 0, 0
+  local removed, placed, proposals, slope, span = 0, 0, 0
   -- Restrict long diagonal sweeps to the strip around the contact path.
   if abs(dy) > reach then
     slope, span = dx/dy, reach * sqrt(len2) / abs(dy)
@@ -250,10 +288,23 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
           local x, y = i - ax, j - ay
           local along = x * dx + y * dy
           local s = clamp(along * inv)
+          if half then
+            -- Closest point on the swept axle segment. Project onto its
+            -- span first, then onto the path of a shoulder if outside it.
+            if inverseTravel then s=clamp((x*uy-y*ux)*inverseTravel) end
+            local across=x*ux+y*uy-s*axleTravel
+            if abs(across)>half then
+              across=across>0 and half or -half
+              s=clamp((along-across*axleTravel)*inv)
+            end
+            x,y=x-across*ux,y-across*uy
+            along=along-across*axleTravel
+          end
           x, y = x - dx * s, y - dy * s
           local dist2 = x * x + y * y
-          if dist2 < reach * reach then
-            local d = sqrt(dist2) - r
+          local radius=half and 1.5 or r
+          if dist2 < (radius+shoulder)^2 then
+            local d = sqrt(dist2) - radius
             local p, z = (j - oy) * SIDE + i - ox + 1, az + dz * s
             t = t or obtain(k, dirty)
             local old = read(t, p, z)
@@ -276,6 +327,11 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
                 local a = (d - 0.4) / (shoulder - 0.4)
                 nextHeight = max(old, 0.36 * cut * 4 * a * (1 - a))
               end
+            elseif sink and d < .4 then
+              -- The pressure model already accounts for slip, load and
+              -- compaction. Clip to its absolute target once per cell.
+              local target=sinkA+(sink-sinkA)*s
+              nextHeight=min(old,-target*smooth((.4-d)/1.16))
             elseif d < 0.4 then
               local profile = smooth((0.4 - d) / 1.16)
               -- The first pass compacts loose grains. Later passes settle
@@ -299,43 +355,53 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
               local cap=min(.34,max(.12,lift*thick))
               if inv>0 and width<.45 then cap=min(cap,.12+.03*spin) end
               local peak=min(height*imprint,cap/max(.001,thick))
+              if sink then
+                local rise=sideRise*(sinkA+(sink-sinkA)*s)
+                if inv>0 and along>len2 then rise=rise*(1+.55*(along-len2)*sqrt(inv/dist2)) end
+                peak=min(rise,.95,(width<.45 and .12+.03*spin or .34)/max(.001,thick))
+              end
               nextHeight=max(old,peak*profile*(2-profile))
             end
-            if nextHeight and (abs(nextHeight - old) > 0.0001 or (not cutA and d < 0 and old < 0)) then
+            if nextHeight and (abs(nextHeight - old) > 0.0001 or (not cutA and not sink and d < 0 and old < 0)) then
               -- The neighbouring tile also stores edge samples. Count them once.
               local change = nextHeight-old
               if (transport or not cutA) and i < ox+N and j < oy+N then
                 local amount = change*(thickA+(thickB-thickA)*s)
                 if amount<0 then removed=removed-amount else placed=placed+amount end
               end
-              write(t,p,z,nextHeight,change)
-              dirty[k] = true
+              if not cutA and change>0 then
+                proposals=proposals+1
+                targets[proposals],indices[proposals],gains[proposals],levels[proposals],floors[proposals]=t,p,change,old,z
+              else
+                write(t,p,z,nextHeight,change)
+                dirty[k] = true
+              end
             end
           end
         end
       end
     end
   end
-  return removed * STEP * STEP, placed * STEP * STEP
-end
-function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,light,thickA,thickB,collect)
-  M.beginTransfer(thickA)
-  local removed,placed=sweep(ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan,thickA,thickB,light)
-  -- A turn on a pre-cut track can expose fresh shoulders with little
-  -- powder left to move. Limit every deposit, including tile-edge copies,
-  -- to the material actually lifted by this pass.
-  if placed>removed then
-    local scale=removed/placed
-    for i=1,transfer do
-      local q=deltas[i]
-      if q>0 then
-        local t,p=refs[i],ids[i]
-        t.amount[p]=t.amount[p]-q*(1-scale)
-        deltas[i]=q*scale
+  if proposals>0 then
+    -- At a crossing or the end of a short step the proposed shoulders
+    -- can exceed the available material. Scale tile copies identically.
+    local scale=placed>0 and min(1,removed*(sink and .8 or 1)/placed) or 0
+    if scale>0 then
+      for i=1,proposals do
+        local t=targets[i]
+        dirty[key(t.gx/N,t.gy/N)]=true
       end
     end
-    placed=removed
+    deposit(proposals,scale)
+    placed=placed*scale
   end
+  return removed * STEP * STEP, placed * STEP * STEP
+end
+-- Optional sink and sinkA are fractions of the undisturbed thickness at
+-- B and A. fx,fy give the horizontal rolling direction (not velocity).
+function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,light,thickA,thickB,collect,sink,sinkA,fx,fy)
+  M.beginTransfer(thickA)
+  local removed,placed=sweep(ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan,thickA,thickB,light,sink,sinkA,fx,fy)
   return removed,placed,M.settle(removed,placed,collect)
 end
 function M.push(ax,ay,az,bx,by,bz,cutA,cutB,dirty,transport,maxSpan,thickA,thickB)
@@ -346,7 +412,6 @@ end
 -- Return the actual volume received by the lattice, in cubic metres.
 -- Limits are in metres above fresh snow. Taper the ceiling as well as
 -- the gain to keep saturated banks round instead of flat-topped bars.
-local targets, indices, gains, levels, floors = {}, {}, {}, {}, {}
 function M.bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
   local dx, dy, dz = bx-ax, by-ay, bz-az
   local len = sqrt(dx*dx+dy*dy)
@@ -424,12 +489,7 @@ function M.bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
   -- Normalize after sampling so even sub-cell sweeps use the exact same
   -- budget on both sides of a tile boundary, including four-way corners.
   local scale = placed>0 and min(1,volume/(placed*STEP*STEP)) or 0
-  for i=1,n do
-    local t,p = targets[i],indices[i]
-    local change=gains[i]*scale
-    write(t,p,floors[i],levels[i]+change,change)
-    targets[i] = nil
-  end
+  deposit(n,scale)
   return placed*STEP*STEP*scale
 end
 return M

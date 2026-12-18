@@ -9,6 +9,7 @@ local propNodes
 local remote, mass, footprint, spring, nodeMass, ids = false, 0, 0, nil, {}, {}
 local supports, supportAge = {}, 1
 local covered, gripMode, fallback, slippery = {}, nil, {}, {}
+local tyres, useTyres
 
 local function finite(n)
   return type(n) == "number" and n > -1e8 and n < 1e8
@@ -327,12 +328,14 @@ local function grip(index,w,dt)
 end
 
 local function reset()
+  if tyres then tyres.reset() end
   if next(touching) then send("") end
   if bodySent then sendBody("") end
   for index in pairs(fallback) do releaseGrip(index,wheels and wheels.wheels and wheels.wheels[index]) end
   covered,supports,supportAge = {},{},1
   bodyTimer, parked = 0, false
   touching, strength, untilSample, age = {}, {}, 0, timeout
+  if useTyres and wheels and wheels.wheels then tyres.start(wheels.wheels,v.data.nodes,nodeMass,mass) end
 end
 
 function M.setActive(enabled,acceptAllGround,nonPlayer)
@@ -340,11 +343,21 @@ function M.setActive(enabled,acceptAllGround,nonPlayer)
   acceptAllGround = acceptAllGround == true
   nonPlayer = nonPlayer == true
   if enabled == active and anyGround == acceptAllGround and remote==nonPlayer then return end
+  useTyres=false
   reset()
   active, anyGround, remote = enabled, acceptAllGround, nonPlayer
   interval = remote and 1/15 or 1/30
   mass,footprint,spring,nodeMass,ids,propNodes = 0,0,nil,{},{},nil
   underside = active and findUnderside() or {}
+  if active and anyGround and not remote and mass>0 and wheels and wheels.wheels and next(wheels.wheels)
+    and enablePhysicsStepHook and obj.applyForceVector and obj.getNodeVelocityVector and obj.getDirectionVector then
+    if not tyres then
+      tyres=require('extensions/snowpack/tyres')
+      enablePhysicsStepHook()
+    end
+    useTyres=true
+    tyres.start(wheels.wheels,v.data.nodes,nodeMass,mass)
+  end
   snow,slippery = {},{}
   if active and particles and particles.getMaterialsParticlesTable then
     for id, mat in pairs(particles.getMaterialsParticlesTable()) do
@@ -356,8 +369,9 @@ function M.setActive(enabled,acceptAllGround,nonPlayer)
 end
 
 -- Only accept feedback for still-loaded wheels. Missing entries mean zero drag.
-function M.resistance(values,depths,mode)
+function M.resistance(values,depths,mode,beds)
   if not active or type(values) ~= "table" then return end
+  if useTyres then tyres.receive(beds,mode) end
   strength, age, covered, gripMode = {}, 0, {}, mode
   if type(depths)=="table" then
     for index,h in pairs(depths) do
@@ -365,7 +379,7 @@ function M.resistance(values,depths,mode)
     end
   end
   for index, value in pairs(values) do
-    if touching[index] and finite(value) and value > 0 then
+    if touching[index] and finite(value) and value > 0 and not (useTyres and beds and beds[index]) then
       strength[index] = min(1, value)
     end
   end
@@ -432,7 +446,7 @@ end
 
 -- A tyre alternates between its two tread edges. Project the contacting node
 -- into the centre plane to prevent side-to-side jitter on successive frames.
-local function patch(w)
+local function patch(w,virtual)
   local a, b = obj:getNodePosition(w.node1), obj:getNodePosition(w.node2)
   local mid, axis = (a + b) * 0.5, (b - a):normalized()
   if abs(axis.z) > 0.94 or axis:squaredLength() < 0.9 then return end
@@ -446,9 +460,9 @@ local function patch(w)
     end
     if finite(def.wheelOffset) and def.wheelOffset~=0 then mid=mid+axis*def.wheelOffset end
   end
-  local radius = w.dynamicRadius or w.radius
+  local radius = virtual and w.radius or w.dynamicRadius or w.radius
   if not finite(radius) or radius <= 0 then return end
-  if w.lastTreadContactNode then
+  if not virtual and w.lastTreadContactNode then
     local offset = (obj:getNodePosition(w.lastTreadContactNode) - mid):projectToOriginPlane(axis)
     if offset.z < -0.3 * radius and offset:squaredLength() < 2.25 * radius * radius then
       return mid + offset
@@ -457,6 +471,17 @@ local function patch(w)
   -- At spawn or after a reset the engine may report load before the first
   -- collision node. Use the current compressed radius, without any lookahead.
   return mid + vec3(0, 0, -1):projectToOriginPlane(axis):normalized() * radius
+end
+
+function M.onPhysicsStep(dt)
+  if useTyres then tyres.step(dt) end
+end
+function M.tyreStatus()
+  return useTyres and tyres.status() or {}
+end
+
+local function sampling(index,w)
+  return loaded(w) or (useTyres and tyres.probe(index,w))
 end
 
 local function resist(w, fraction, dt, vehicleVelocity,depth)
@@ -494,7 +519,7 @@ function M.updateGFX(dt)
   local list = wheels.wheels
   local changed = false
   for index in pairs(touching) do
-    if not loaded(list[index]) then
+    if not sampling(index,list[index]) then
       releaseGrip(index,list[index])
       touching[index], strength[index], changed = nil, nil, true
     end
@@ -505,9 +530,9 @@ function M.updateGFX(dt)
     if v.x * v.x + v.y * v.y > 0.04 then velocity = v end
   end
   for index, w in pairs(list) do
-    if loaded(w) then
+    if sampling(index,w) then
       if not touching[index] then touching[index], changed = true, true end
-      grip(index,w,dt)
+      if loaded(w) then grip(index,w,dt) else releaseGrip(index,w) end
       if velocity and strength[index] then resist(w, strength[index], dt, velocity,covered[index]) end
     end
   end
@@ -515,25 +540,31 @@ function M.updateGFX(dt)
   if not changed and (untilSample > 0 or not next(touching)) then return end
   untilSample = changed and interval or (untilSample % interval)
   if untilSample < 1e-8 then untilSample = interval end
-  local origin, data = obj:getPosition(), {}
+  local origin, data, probes = obj:getPosition(), {}, {}
   for index in pairs(touching) do
     local w = list[index]
-    local pos = patch(w)
+    local load,slip,radius,fx,fy
+    if useTyres then load,slip,radius,fx,fy=tyres.describe(index,w) end
+    local pos = (load or loaded(w)) and patch(w,load and not loaded(w))
     if pos then
       pos = origin + pos
       if finite(pos.x) and finite(pos.y) and finite(pos.z) then
         local width = finite(w.tireWidth) and w.tireWidth > 0 and min(w.tireWidth, 1.5) or 0.2
-        local slip = finite(w.lastSlip) and abs(w.lastSlip) or 0
+        if load then
+          probes[#probes+1]=string.format("[%d]={%.4f,%.5f,%.5f}",index,radius,fx,fy)
+        end
+        slip=slip or (finite(w.lastSlip) and abs(w.lastSlip) or 0)
         data[#data + 1] = string.format("%d,%.4f,%.4f,%.4f,%.3f,%.1f,%.2f",
-          index, pos.x, pos.y, pos.z, width, w.downForceRaw, slip)
+          index, pos.x, pos.y, pos.z, width, load or w.downForceRaw, slip)
       end
     end
   end
+  if #probes>0 then data[#data+1]="tyres={"..table.concat(probes,",").."}" end
   send(table.concat(data, ","),origin)
 end
 
 M.onReset = reset
 M.onSetClusterPosRelRot = reset
 M.onPlayersChanged = reset
-M.onExtensionUnloaded = reset
+function M.onExtensionUnloaded() useTyres=false reset() end
 return M

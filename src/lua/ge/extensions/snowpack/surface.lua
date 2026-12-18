@@ -413,14 +413,14 @@ function M.scatter(base,P,n,step,x0,y0,depth)
   end
 end
 
-function M.contact(x,y,tyreZ,maxDepth)
+function M.contact(x,y,tyreZ,maxDepth,penetration)
   local reach=maxDepth and max(.5,1.8*maxDepth+.09) or .5
   -- Start a little above a known contact. A high cast can hit an overhead deck.
   origin:set(x,y,tyreZ+.34)
   local distance=castRayStatic(origin,down,reach+.35)
   local z=distance and distance>=0 and distance<reach+.35 and tyreZ+.34-distance
   if not z then z=recover(tyreZ+.34,reach+.35) end
-  if not z or z-tyreZ>(maxDepth and .08 or .5) or tyreZ-z>reach then return end
+  if not z or z-tyreZ>(penetration or (maxDepth and .08 or .5)) or tyreZ-z>reach then return end
   local mask,dirt=cover(x,y,z)
   if mask>0 then return z,mask,dirt end
 end

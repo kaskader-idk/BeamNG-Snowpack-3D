@@ -25,6 +25,16 @@ Die Erweiterung speichert die eigenen Optionen in `settings/snowpack3D.json` im 
 
 ## Was simuliert wird
 
+### Fahren auf der Schneedecke (#21)
+
+Am Spielerfahrzeug kann die Schneedecke die Räder tragen, wenn sie den festen Untergrund bereits verlassen haben. Als Ausgangswert verteilt die Mod die Masse der Fahrzeugknoten auf die Achsen. Aus Radlast, Reifenbreite und Radius schätzt sie anschließend den Bodendruck. Ein breiter Reifen sinkt bei gleicher Last weniger ein. Beim Durchdrehen gräbt er sich tiefer ein. Vor einem Reifen kostet das Verschieben von frischem Schnee mehr Kraft als die Fahrt in einer bereits verdichteten Spur.
+
+Die Mod prüft die Lage der Radnaben im Physiktakt bis zu 500-mal pro Sekunde. Eine gedämpfte Feder begrenzt das Einsinken. Aus Raddrehzahl, Lenkwinkel und Nabengeschwindigkeit berechnet die Mod die Reibkräfte und das Gegenmoment am Rad. Dadurch kann das Fahrzeug im Schnee anfahren, lenken und bremsen. Die Reibkraft ist durch die tatsächlich vom Schnee getragene Last begrenzt. Ohne gültige neue Oberflächendaten laufen die Zusatzkräfte nach 215 ms Simulationszeit aus.
+
+Für einen Vergleich auf **Grid, Small, Pure** mit 50 cm Schnee auf zwei frischen Streifen ausrollen lassen. Anschließend auf der eigenen Spur zurückfahren. In der Fahrzeugkonsole **Vehicle Lua** zeigt `dump(snowpackWheels.tyreStatus())` je Rad die geschätzte Ruhelast (`load`), aktuelle Stützkraft (`normal`), Längskraft am Profil (`traction`) und den zusätzlichen Rollwiderstand (`drag`) in Newton. `bed` ist die Höhe der verdichteten Schicht in Weltkoordinaten. In **GE Lua** zeigt `dump(snowpackLayer.status().tyreVolume)` die kumulierten Mengen für Reifenspuren, Wälle, Verdichtung und am Fahrzeug aufgefangenen Schnee in Kubikmetern. Mehrmals bewegter Schnee wird mehrmals gezählt.
+
+Die Tragfähigkeit ist eine Näherung für lockeren Schnee. Die Grundmod bestimmt weiterhin den Untergrund. KI-Fahrzeuge und Räder ohne geeignete Physikdaten verwenden das einfachere Kontaktmodell. Bei tiefen Spuren, hoher Beladung oder zu viel Gas kann ein Fahrzeug stecken bleiben.
+
 ### Schneebewegung und Ablagerungen (#20)
 
 Im Nahbereich rechnet die Erweiterung mit 8 cm breiten Schneesäulen. Über einer verdichteten Basis liegt eine bewegliche Schicht. Wo ein Reifen, ein Pflug oder ein Objekt Schnee verdrängt, kann lockeres Material von steilen Kanten in die Spur zurückrutschen. Benachbarte Säulen tauschen dabei dasselbe Volumen aus, auch bei unterschiedlicher Ausgangshöhe. Der Rechner verarbeitet bis zu 36 Bereiche mit jeweils 5 × 5 Säulen pro Simulationsschritt bei 30 Hz. Bei hoher Last setzen sich einzelne Wälle deshalb später.
