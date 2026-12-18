@@ -19,7 +19,7 @@ function M.count() return count end
 function M.balance(id)
   local v = vehicles[id or false]
   if not v then return 0,0,0,0 end
-  return v.removed,v.placed,v.removed-v.placed,v.front
+  return v.removed,v.placed,v.removed-v.placed-v.captured,v.front,v.captured
 end
 
 local function finite(n)
@@ -86,7 +86,7 @@ local function floorGap(left,right,l,r,dirty)
   return moved
 end
 
-local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor)
+local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor,collect)
   local n=#parts
   if n==0 then return 0 end
   local sx,sy = -fy,fx
@@ -172,7 +172,7 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor)
   end
   actor.removed=actor.removed+total
   if total < .00001 or len < .025*n then
-    field.settle(total,0)
+    actor.captured=actor.captured+field.settle(total,0,collect)
     return pushes
   end
   -- First roll a wave ahead of the actual leading edge. On the next
@@ -235,11 +235,11 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor)
     spill(front,fx*offset,fy*offset,share,cap)
   end
   actor.placed=actor.placed+placed+wave
-  field.settle(total,placed+wave)
+  actor.captured=actor.captured+field.settle(total,placed+wave,collect)
   return pushes
 end
 
-function M.receive(packet, depth, dirty, simClock, vehicleId)
+function M.receive(packet, depth, dirty, simClock, vehicleId, intercept)
   local key=vehicleId or false
   local actor=vehicles[key]
   if type(packet)~='table' or #packet>160 or #packet%4~=0 or not finite(depth) or depth<=0 then
@@ -247,7 +247,7 @@ function M.receive(packet, depth, dirty, simClock, vehicleId)
     return 0,{}
   end
   if not actor then
-    actor={paths={},pushes=0,removed=0,placed=0,front=0}
+    actor={paths={},pushes=0,removed=0,placed=0,front=0,captured=0}
     vehicles[key]=actor
   end
   local spring=finite(packet.spring) and min(1,max(0,packet.spring)) or 0
@@ -304,8 +304,14 @@ function M.receive(packet, depth, dirty, simClock, vehicleId)
       end
     end
   end
+  local called=false
+  local function collect(volume)
+    called=true
+    return intercept(packet,support,volume)
+  end
   local pushes = moveGroup(blade,true,fx,fy,depth,dirty,span,actor)
-               + moveGroup(body,false,fx,fy,depth,dirty,span,actor)
+               + moveGroup(body,false,fx,fy,depth,dirty,span,actor,intercept and collect)
+  if intercept and not called then collect(0) end
   actor.paths, actor.pushes, count = current, actor.pushes+pushes, count+pushes
   return pushes,support
 end

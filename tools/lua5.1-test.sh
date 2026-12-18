@@ -14,7 +14,8 @@ if [ "$#" -eq 0 ]; then
   else
     printf '%s\n' 'Without BEAMNG_HOME, running the standalone tests.'
     set -- tests/terrain14.lua tests/displacement.lua tests/test-field.lua tests/banks.lua \
-      tests/contour.lua tests/trees.lua tests/lag.lua tests/noloss.lua
+      tests/contour.lua tests/trees.lua tests/lag.lua tests/noloss.lua \
+      tests/edge20.lua tests/granular20.lua
   fi
 fi
 for test in "$@"; do

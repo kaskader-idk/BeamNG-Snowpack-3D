@@ -122,7 +122,7 @@ local function cover(x,y,z,step)
   if wet(x,y,z) then return 0 end
   local ceiling=roofRay(x,y,z)
   local light=exposure(x,y,z,ceiling)
-  if light==0 then return 0 end
+  if light==0 then return 0,nil,ceiling end
   local m,dirt=roadway(x,y,z,step)
   return m*light,dirt,ceiling
 end
@@ -164,9 +164,19 @@ local function layers(x,y,z,hint,nearby,step)
     end
   end
   local mask,dirt,over=cover(x,y,z,step)
-  if nearby and mask>0 and over and over>1.75 and over<11 then
-    local roof=height(x,y,z+over,1.6)
-    if roof and roof-z>1.75 then return z,mask,dirt,roof end
+  if nearby and over and over>1.75 and over<11 then
+    -- A completely sheltered lane can still have an exposed roadway
+    -- above it. Probe from above the slab, not from inside its concrete.
+    local roof=height(x,y,z+over,2.4)
+    if roof and roof-z>=over-.12 and not roofRay(x,y,roof) then
+      return z,mask,dirt,roof
+    end
+    -- Deep girders and light fixtures can be the first upward hit.
+    -- A second short cast can reach the pavement above them.
+    roof=height(x,y,z+over,4.2)
+    if roof and roof-z>1.75 and not roofRay(x,y,roof) then
+      return z,mask,dirt,roof
+    end
   end
   return z,mask,dirt
 end
@@ -174,13 +184,24 @@ function M.probe(x, y, hint, rise)
   return layers(x,y,height(x,y,hint,rise),hint,true)
 end
 
+-- A dry lower deck needs no ground mesh. Use the exposed deck as the
+-- primary render surface so its thickness, contours and drift match the
+-- approaching road. Contact probes still report the dry lower level.
+function M.deck(x,y,h,mask,dirt,upper,step)
+  if upper and mask==0 then
+    local amount,stain=roadway(x,y,upper,step)
+    return upper,amount,stain
+  end
+  return h,mask,dirt,upper
+end
+
 -- Look near the vehicle's deck first. An unconditional high cast can
 -- land on a bridge/roof over the road. Expand only across steep grades.
 function M.farProbe(x,y,hint,distance,step)
   local z = height(x,y,hint,4.75)
   if not z then
-    local rise = min(55,1.15+0.45*distance)
-    if rise>4.75 then z = height(x,y,hint,rise) end
+    local rise = max(7.25,min(55,1.15+0.45*distance))
+    z = height(x,y,hint,rise)
   end
   if not z then return nil,0 end
   return layers(x,y,z,hint,distance<65,step)
@@ -303,12 +324,30 @@ end
 
 -- Add wind-blown snow along changes of height and walls. Use the repaired
 -- grid so a single bollard doesn't create a mound. No extra physics casts.
-local function bank(h,z,p)
+local function bank(h,z)
   if not h then return .52 end
-  if roadStage>=5 and p==0 and abs(h-z)<.24 then return .68 end
   -- Low rails let wind through. Avoid exaggerating individual curb
   -- samples as if every railing post were a continuous tall wall.
   return min(1,max(0,(h-z-.36)/1.16))
+end
+
+-- A ray starting below a ceiling returns the road and zero cover.
+-- Limit the angle of the exposed lip instead of piling a wall next
+-- to a flat, dry sample. Border vertices only see their common axis.
+local function dry(base,P,k,z,tolerance)
+  return P[k]==0 and base[k] and abs(base[k]-z)<tolerance
+end
+local function taper(base,P,k,z,i,j,n,step)
+  local x,y=i>0 and i<n,j>0 and j<n
+  local s,eps=n+1,step*.65
+  if x and (dry(base,P,k-1,z,eps) or dry(base,P,k+1,z,eps))
+    or y and (dry(base,P,k-s,z,eps) or dry(base,P,k+s,z,eps)) then
+    return min(.47*step,.48*P[k])
+  end
+  if x and (i>1 and dry(base,P,k-2,z,2*eps) or i<n-1 and dry(base,P,k+2,z,2*eps))
+    or y and (j>1 and dry(base,P,k-2*s,z,2*eps) or j<n-1 and dry(base,P,k+2*s,z,2*eps)) then
+    return min(1.27*step,.80*P[k])
+  end
 end
 
 -- A sloping curb may be hit by just one sample in every second row.
@@ -357,17 +396,18 @@ function M.scatter(base,P,n,step,x0,y0,depth)
         local x,y=x0+step*i,y0+step*j
         local extra=0
         if step<=.81 then
-          local f=max(i>0 and bank(base[k-1],z,P[k-1]) or 0,i<n and bank(base[k+1],z,P[k+1]) or 0,
-            j>0 and bank(base[k-stride],z,P[k-stride]) or 0,j<n and bank(base[k+stride],z,P[k+stride]) or 0)
+          local f=max(i>0 and bank(base[k-1],z) or 0,i<n and bank(base[k+1],z) or 0,
+            j>0 and bank(base[k-stride],z) or 0,j<n and bank(base[k+stride],z) or 0)
           if step<.6 and f<1 then
-            f=max(f,.40*max(i>1 and bank(base[k-2],z,P[k-2]) or 0,i<n-1 and bank(base[k+2],z,P[k+2]) or 0,
-              j>1 and bank(base[k-stride*2],z,P[k-stride*2]) or 0,j<n-1 and bank(base[k+stride*2],z,P[k+stride*2]) or 0))
+            f=max(f,.40*max(i>1 and bank(base[k-2],z) or 0,i<n-1 and bank(base[k+2],z) or 0,
+              j>1 and bank(base[k-stride*2],z) or 0,j<n-1 and bank(base[k+stride*2],z) or 0))
           end
           -- Avoid false hard steps at the seams of different sample grids.
           local edge=min(i,j,n-i,n-j)
           if edge>0 then extra=min(.26,.41*depth)*f*(.92+.08*math.sin(1.7*x-.8*y)) end
         end
-        P[k]=P[k]*drift.factor(x,y)+extra*P[k]/depth
+        local limit=step<=.81 and taper(base,P,k,z,i,j,n,step)
+        P[k]=limit or P[k]*drift.factor(x,y)+extra*P[k]/depth
       end
     end
   end

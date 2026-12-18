@@ -2,6 +2,7 @@
 -- tiles use 8x8 quads. Tyres promote a tile to 40x40 with identical edges.
 local drift = require('snowpack/powder')
 local field = require('snowpack/field')
+local granular = require('snowpack/granular')
 local surface = require('snowpack/surface')
 local roads = require('snowpack/roads')
 local edges = require('snowpack/edges')
@@ -54,6 +55,7 @@ local function deleteObject(name)
 end
 
 function M.reset(release)
+  granular.reset()
   distant.reset()
   surface.resetCanopy()
   triangles=0
@@ -122,8 +124,25 @@ function M.confirm(x,y,h)
   end
 end
 
+-- The solver uses the same cached, repaired ground and exposure samples as
+-- rendering. It never raycasts per grain or reads the visible mesh back.
+local function columnDepth(gx,gy)
+  local tx,ty=floor(gx/fine),floor(gy/fine)
+  local t=tiles[key(tx,ty)]
+  if not t or not t.base then return end
+  local x,y=(gx-tx*fine)*coarse/fine,(gy-ty*fine)*coarse/fine
+  local i,j=floor(x),floor(y)
+  if not t.cells[j*coarse+i+1] then return end
+  local k=j*(coarse+1)+i+1
+  local u,v=x-i,y-j
+  local a,b,c,d=(1-u)*(1-v),u*(1-v),(1-u)*v,u*v
+  local h,p=t.base,t.powder
+  return a*h[k]+b*h[k+1]+c*h[k+coarse+1]+d*h[k+coarse+2],
+    (a*p[k]+b*p[k+1]+c*p[k+coarse+1]+d*p[k+coarse+2])*depth/t.sampleDepth
+end
 function M.start(metres, road, range)
   M.reset(false)
+  granular.reset(columnDepth)
   surface.prepare(road)
   ensureMaterial()
   depth = metres
@@ -175,9 +194,10 @@ local function sample(t, px, py, pz)
         h,mask,amount,upper=surface.probe(x,y,t.groundHint,.78)
       end
       if not h then h,mask,amount,upper=surface.probe(x,y,pz,rise) end
-      -- A steep grade can leave the far strip outside the regular probe.
-      -- Only extend a failed distant ray, never a contact below the car.
-      if not h and rise>3.5 then h,mask,amount,upper=surface.probe(x,y,pz,rise+2.5) end
+      -- At a tunnel mouth the first ray can start inside the approach
+      -- embankment even beside the car. Only retry failed render probes.
+      if not h then h,mask,amount,upper=surface.probe(x,y,pz,7.25) end
+      if upper then h,mask,amount,upper=surface.deck(x,y,h,mask,amount,upper,step) end
       local index = j * stride + i + 1
       if dirt then
         dirt[index]=amount or 0
@@ -192,7 +212,7 @@ local function sample(t, px, py, pz)
   misses,broken = surface.repair(base,powder,cells,coarse,step,t.x,t.y,depth,dirt)
   surface.scatter(base,powder,coarse,step,t.x,t.y,depth)
   if broken then surface.soften(base,powder,coarse,step) end
-  t.contour=broken and contour.sample(base,cells,coarse,step,t.x,t.y)
+  t.contour=broken and contour.sample(base,cells,coarse,step,t.x,t.y,nil,powder)
   t.eaves=contour.roof(roof,coarse,step,t.x,t.y,edges.prune)
   t.shiftX,t.shiftY=nil,nil
   if broken and not t.contour then t.shiftX,t.shiftY=edges.round(base,powder,cells,coarse,step,t.x,t.y) end
@@ -271,7 +291,7 @@ local function vertices(t, history, n, pool)
       local fallback = H[a] or H[b] or H[c] or H[d] or t.hint
       local base = mix(H[a] or fallback, H[b] or fallback, H[c] or fallback, H[d] or fallback, u,v)
       local thick = mix(P[a],P[b],P[c],P[d],u,v)*factor
-      local change = history and field.read(history, j*(fine/n)*(fine+1)+i*(fine/n)+1, base) or 0
+      local change = history and field.filtered(history, j*(fine/n)*(fine+1)+i*(fine/n)+1, base,depth) or 0
       local p, tex = verts[k], uvs[k]
       p.x, p.y = x, y
       if dx then
@@ -357,16 +377,24 @@ local function geometry(t, history, low)
         pool.draw[j*n+i+1]=true
         -- BeamNG uses clockwise front faces as viewed from above.
         local a,b,c,d = corners[k],corners[k+side],corners[k+side+1],corners[k+1]
-        faces[nf+1],faces[nf+2],faces[nf+3] = a,b,c
-        faces[nf+4],faces[nf+5],faces[nf+6] = a,c,d
+        -- Connect the closest elevations. A fixed diagonal cuts across
+        -- one direction of travel and produces regularly spaced spikes.
+        if abs(verts[k].z-verts[k+side+1].z)>abs(verts[k+side].z-verts[k+1].z) then
+          faces[nf+1],faces[nf+2],faces[nf+3] = d,a,b
+          faces[nf+4],faces[nf+5],faces[nf+6] = b,c,d
+        else
+          faces[nf+1],faces[nf+2],faces[nf+3] = a,b,c
+          faces[nf+4],faces[nf+5],faces[nf+6] = a,c,d
+        end
         nf = nf + 6
       end
     end
   end
   for i = #faces, nf+1, -1 do faces[i] = nil end
-  if nf > 0 then
+  if nf > 0 or t.roof then
     edges.finish(pool,n,step,t.dirt and pool.stain,t.roof and pool.upper,depth)
-    return contour.finish(pool,t,coarse,depth,history)
+    local data=contour.finish(pool,t,coarse,depth,history)
+    if data[1][1] then return data end
   end
 end
 
@@ -616,6 +644,7 @@ function M.update(px,py,pz,dirty,dt,sim)
   publish()
   lead(dx,dy,dt)
   move(px,py,pz)
+  granular.update(sim or 0,dirty)
   for k in pairs(dirty) do
     local t=tiles[k]
     if t then t.dirty,t.stamped=true,true

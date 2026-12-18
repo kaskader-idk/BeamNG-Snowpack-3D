@@ -174,6 +174,14 @@ end
 ground=zero
 roof=function() return 4.5 end
 assert(not s.contact(0,0,0))
+local lower,mask,_,deck=s.probe(0,0,.5,1.2)
+assert(close(lower,0) and mask==0 and close(deck,4.5))
+local topH,topMask,_,extra=s.deck(0,0,lower,mask,nil,deck,.4)
+assert(close(topH,4.5) and topMask==1 and not extra)
+mesh.start(.45,5,85)
+for i=1,8 do mesh.update(0,0,.5,{},.033,.033) end
+assert(bridges>10,'missing upper layer over a fully sheltered road')
+bridges=0
 roof=function(x,y) if abs(x)<1.55 then return 4.5 end end
 local h,m,d,top=s.farProbe(0,0,.7,12)
 assert(close(h,0) and m>.1 and m<.8 and close(top,4.5))

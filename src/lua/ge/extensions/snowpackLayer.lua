@@ -6,6 +6,7 @@ local traffic = require('snowpack/traffic')
 local clumps = require('snowpack/clumps')
 local powder = require('snowpack/powder')
 local field = require('snowpack/field')
+local granular = require('snowpack/granular')
 local body = require('snowpack/body')
 local mesh = require('snowpack/mesh')
 local surface = require('snowpack/surface')
@@ -29,6 +30,10 @@ local viewRange=190
 local prev, dirty, reports, presses, lastDrag = {}, {}, 0, 0, 0
 local simClock, lastReport = 0, 0
 local function finite(n) return type(n)=='number' and n > -1e7 and n < 1e7 end
+
+local function land(x,y,z,volume)
+  return granular.land(x,y,z,volume,dirty)
+end
 
 -- The companion batches its collision changes until the map is ready.
 -- Limit the guard to the actual rebuild, leave the engine API untouched,
@@ -172,7 +177,6 @@ local function contacts(id, packet, origin)
         local fresh = field.looseness(x,y,h)
         local localDepth = depth*powder.factor(x,y)
         local cover=localDepth*mask
-        if not other then clumps.contact(wheel,x,y,h,width,slip,cover,fresh) end
         metres[#metres+1]=string.format('[%d]=%.4f',wheel,cover)
         local strength = min(1,cover/0.15) * drag * (0.08 + 0.92*fresh)
         if strength>0 then
@@ -186,10 +190,15 @@ local function contacts(id, packet, origin)
         if not old or distance > 0.025^2 or (slip>1.3 and simClock-old.time>0.08)
             or simClock-old.time > min(1,lifetime*0.02) then
           local a = old or {x=x, y=y, z=h}
-          field.press(a.x,a.y,a.z,x,y,h,width,load,slip,dirty,span,load<.55*reference,a.cover or cover,cover)
+          local function collect(volume)
+            return clumps.contact(wheel,x,y,h,width,slip,cover,fresh,volume)
+          end
+          field.press(a.x,a.y,a.z,x,y,h,width,load,slip,dirty,span,load<.55*reference,
+            a.cover or cover,cover,not other and collect)
           presses = presses+1
           now[wheel] = {x=x, y=y, z=h, time=simClock, load=reference, cover=cover}
         else
+          if not other then clumps.contact(wheel,x,y,h,width,slip,cover,fresh,0) end
           old.load=reference
           now[wheel] = old
         end
@@ -211,8 +220,7 @@ local function underside(id,packet,origin)
   local v=be:getObjectByID(id)
   if not v then return end
   align(v,packet,origin,4)
-  local _,heights=body.receive(packet,depth,dirty,simClock,id)
-  if id==vid and heights and clumps.sweep then clumps.sweep(packet,heights) end
+  local _,heights=body.receive(packet,depth,dirty,simClock,id,id==vid and clumps.sweep)
   if heights then
     local points={}
     for node,z in pairs(heights) do
@@ -270,7 +278,8 @@ local function tick(dt, sim)
   centre = {x=p.x,y=p.y,z=p.z}
   traffic.update(dt or 0,vid,p,ai)
   mesh.update(p.x,p.y,p.z,dirty,dt,sim)
-  clumps.update(v,sim)
+  local snowfall=weather.snowfall and min(1,max(0,tonumber(weather.intensity) or .45)) or 0
+  clumps.update(v,sim,land,snowfall)
 end
 
 -- BeamNG invokes onUpdate before the physics step. Submit the surface and
@@ -282,7 +291,10 @@ end
 
 function M.status()
   local count, builds, farCount, queued, trailCount, tris, core = mesh.stats()
-  return {active=active, traffic=traffic.count(), trafficReports=trafficReports, coreReady=core, triangles=tris, meshes=count, builds=builds, reports=reports, presses=presses,
+  local blocks,flow=granular.stats()
+  local attached,airborne=0,0
+  if clumps.inventory then attached,airborne=clumps.inventory() end
+  return {flowBlocks=blocks,flowVolume=flow,attached=attached,airborne=airborne,active=active, traffic=traffic.count(), trafficReports=trafficReports, coreReady=core, triangles=tris, meshes=count, builds=builds, reports=reports, presses=presses,
     canopy=require('snowpack/trees').status(),panels=clumps.status and clumps.status(),
     range=viewRange, clumps=clumps.count(), bodyPresses=body.count(), distant=farCount or 0, queued=queued or 0, trails=trailCount or 0,
     lastDrag=lastDrag, tiles=field.count(), depthCm=active and depth*100 or 0, failed=failed}

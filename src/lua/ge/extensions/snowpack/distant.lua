@@ -72,6 +72,7 @@ local function sample(t,n,pz)
       local x=t.x+i*step
       local dist=sqrt((x-ox)^2+(y-oy)^2)
       local h,mask,amount,upper=surface.farProbe(x,y,pz,dist,step)
+      if upper then h,mask,amount,upper=surface.deck(x,y,h,mask,amount,upper,step) end
       if dirt then dirt[k]=amount or 0 end
       if upper then roof=roof or {} roof[k]=upper end
       base[k]=h
@@ -81,7 +82,7 @@ local function sample(t,n,pz)
   local _,broken=surface.repair(base,powder,cells,n,step,t.x,t.y,depth,dirt)
   surface.scatter(base,powder,n,step,t.x,t.y,depth)
   if broken and step<=.81 then surface.soften(base,powder,n,step) end
-  t.contour=broken and contour.sample(base,cells,n,step,t.x,t.y)
+  t.contour=broken and contour.sample(base,cells,n,step,t.x,t.y,nil,powder)
   t.eaves=contour.roof(roof,n,step,t.x,t.y,edges.prune)
   t.shiftX,t.shiftY=nil,nil
   if broken and not t.contour then t.shiftX,t.shiftY=edges.round(base,powder,cells,n,step,t.x,t.y) end
@@ -143,8 +144,13 @@ local function render(t)
         if ok and (p.z>base[k] or verts[k+1].z>base[k+1] or verts[k+span].z>base[k+span]
             or verts[k+span+1].z>base[k+span+1]) then
           local v,w,u,q=ids[k],ids[k+span],ids[k+span+1],ids[k+1]
-          faces[nf+1],faces[nf+2],faces[nf+3]=v,w,u
-          faces[nf+4],faces[nf+5],faces[nf+6]=v,u,q
+          if abs(p.z-verts[k+span+1].z)>abs(verts[k+span].z-verts[k+1].z) then
+            faces[nf+1],faces[nf+2],faces[nf+3]=q,v,w
+            faces[nf+4],faces[nf+5],faces[nf+6]=w,u,q
+          else
+            faces[nf+1],faces[nf+2],faces[nf+3]=v,w,u
+            faces[nf+4],faces[nf+5],faces[nf+6]=v,u,q
+          end
           nf=nf+6
           draw[c]=true
         else
@@ -154,9 +160,10 @@ local function render(t)
     end
   end
   for i=#faces,nf+1,-1 do faces[i]=nil end
-  if nf==0 then stage(t,nil) return end
+  if nf==0 and not t.roof then stage(t,nil) return end
   edges.finish(s,n,step,t.dirt,t.roof,depth)
-  stage(t,contour.finish(s,t,n,depth,false,tracksHere))
+  local data=contour.finish(s,t,n,depth,false,tracksHere)
+  stage(t,data[1][1] and data or nil)
 end
 
 -- In aerial views the free camera may be nowhere near the car. Stream a
