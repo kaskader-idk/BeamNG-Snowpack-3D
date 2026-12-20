@@ -94,7 +94,7 @@ local function findUnderside()
     if w.node2 then skip[w.node2] = true end
     for _, cid in pairs(w.nodes or {}) do skip[cid] = true end
   end
-  local prop = not next(skip) and {} or nil
+  local prop, collidable = not next(skip), {}
   for _, node in pairs(nodes) do
     local p, id = node.pos, node.cid
     if finite(id) and obj.getNodeMass then
@@ -111,7 +111,7 @@ local function findUnderside()
         blade[#blade+1] = node
         left, right = math.min(left,p.x),math.max(right,p.x)
       else
-        if prop then prop[#prop+1]=node end
+        collidable[#collidable+1]=node
         local col, row = math.floor(p.x / 0.32), math.floor(p.y / 0.68)
         local key = col * 1048576 + row
         xmin,xmax,ymin,ymax = min(xmin,p.x),max(xmax,p.x),min(ymin,p.y),max(ymax,p.y)
@@ -152,6 +152,25 @@ local function findUnderside()
   if #candidates>0 then
     local limit = candidates[1].z + (span>6 and .78 or .52)
     local rows = max(1,min(14,math.ceil(span/.95)))
+    -- A low axle often wins the entire last row. Reserve both ends of
+    -- each bumper from the unbinned nodes, so the wave rolls in front
+    -- of the vehicle even when the frame sits below the bumper.
+    if not prop and span>1.5 then
+      local tips={}
+      for _,node in ipairs(collidable) do
+        local p,id=node.pos,node.cid
+        local gap=min(p.y-ymin,ymax-p.y)
+        if gap<=.42 and p.z<=limit+.25 then
+          local slot=(p.y-ymin<span*.5 and 1 or 3)+(p.x>(xmin+xmax)*.5 and 1 or 0)
+          local score=p.z+gap*1.7-.12*abs(p.x-(xmin+xmax)*.5)
+          local t=tips[slot]
+          if not t or score<t.score or (score==t.score and id<t.id) then
+            tips[slot]={id=id,score=score}
+          end
+        end
+      end
+      for i=1,4 do if tips[i] then take(tips[i]) end end
+    end
     for _, node in ipairs(candidates) do
       if node.z > limit then break end
       if not seen[node.col] then take(node) seen[node.col]=true end
@@ -165,7 +184,7 @@ local function findUnderside()
       if #result>=budget or node.z>limit then break end
       take(node)
     end
-    if prop and #blade==0 then propNodes=propEnvelope(prop,result) end
+    if prop and #blade==0 then propNodes=propEnvelope(collidable,result) end
   end
   for _,cid in ipairs(result) do ids[cid] = cid<0 and -1-cid or cid end
   return result
@@ -387,7 +406,8 @@ end
 
 -- Surface heights are from the last swept footprint. Compare them to the
 -- live pose, and expire them before a delayed response can lift a vehicle.
-function M.support(heights)
+function M.support(heights,section)
+  if useTyres then tyres.setPlough(section,mass) end
   if not active or not (mass>0 and obj.applyForceVectorTime and obj.getNodeVelocityVector) then return end
   supports,supportAge={},0
   if type(heights)~="table" then return end
@@ -543,15 +563,15 @@ function M.updateGFX(dt)
   local origin, data, probes = obj:getPosition(), {}, {}
   for index in pairs(touching) do
     local w = list[index]
-    local load,slip,radius,fx,fy
-    if useTyres then load,slip,radius,fx,fy=tyres.describe(index,w) end
+    local load,slip,radius,fx,fy,spin
+    if useTyres then load,slip,radius,fx,fy,spin=tyres.describe(index,w) end
     local pos = (load or loaded(w)) and patch(w,load and not loaded(w))
     if pos then
       pos = origin + pos
       if finite(pos.x) and finite(pos.y) and finite(pos.z) then
         local width = finite(w.tireWidth) and w.tireWidth > 0 and min(w.tireWidth, 1.5) or 0.2
         if load then
-          probes[#probes+1]=string.format("[%d]={%.4f,%.5f,%.5f}",index,radius,fx,fy)
+          probes[#probes+1]=string.format("[%d]={%.4f,%.5f,%.5f,%.3f}",index,radius,fx,fy,spin)
         end
         slip=slip or (finite(w.lastSlip) and abs(w.lastSlip) or 0)
         data[#data + 1] = string.format("%d,%.4f,%.4f,%.4f,%.3f,%.1f,%.2f",

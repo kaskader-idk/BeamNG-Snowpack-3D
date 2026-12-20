@@ -221,7 +221,7 @@ end
 
 -- Sweep a tyre or body footprint along a measured segment in lattice units.
 -- Neighbouring tiles both store their common edge, including negative coords.
-local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cutB, transport, maxSpan, thickA, thickB, light, sink, sinkA, fx, fy)
+local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cutB, transport, maxSpan, thickA, thickB, light, sink, sinkA, fx, fy, churn)
   thickA, thickB = thickA or 1, thickB or thickA or 1
   ax, ay, bx, by = ax / STEP, ay / STEP, bx / STEP, by / STEP
   local dx, dy, dz = bx - ax, by - ay, bz - az
@@ -237,8 +237,17 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
   local pressure = clamp(load / (width * 24000))
   local imprint = 0.43 + 0.41 * sqrt(pressure) + 0.14 * spin
   if light then imprint = .05 + .22 * sqrt(pressure) end
-  local r = width * 0.5 / STEP + spin * 0.44
+  -- The tread tears into the edges of its own rut as it spins. Once
+  -- the widened footprint is empty, the very same pass lifts nothing.
+  local r = width * 0.5 / STEP + spin * 0.44 + (churn or 0)*.95
   local shoulder = transport and (.6+(blade and 7 or 3.4)*min(1.2,max(thickA,thickB))) or cutA and 2.45 or 1.65 + 0.8 * spin
+  -- Sill samples are at most 23 cm apart. The swept contact needs a
+  -- 12 cm radius to bridge them, with a much shorter bevel than a blade.
+  local sill=transport and not blade
+  if sill then
+    r=.12/STEP
+    shoulder=.52+min(.92,1.55*max(thickA,thickB))
+  end
   local half, ux, uy, axleTravel, inverseTravel, sideRise
   if sink then
     sink=clamp(sink)
@@ -317,7 +326,7 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
                 -- A wide, soft shoulder in deep powder. A second sample on
                 -- the very same path cannot dig the bevel deeper each tick.
                 local edge = transport and shoulder or .4
-                local weight = smooth((edge - d) / (edge + .76))
+                local weight = smooth((edge - d) / (edge + (sill and .16 or .76)))
                 -- Clip to a fixed envelope. Multiplying an existing ridge
                 -- by this weight on every overlapping pass makes it collapse
                 -- into a sharp edge at the end of the blade's footprint.
@@ -385,7 +394,7 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
   if proposals>0 then
     -- At a crossing or the end of a short step the proposed shoulders
     -- can exceed the available material. Scale tile copies identically.
-    local scale=placed>0 and min(1,removed*(sink and .8 or 1)/placed) or 0
+    local scale=placed>0 and min(1,removed*(sink and .8-.53*churn or 1)/placed) or 0
     if scale>0 then
       for i=1,proposals do
         local t=targets[i]
@@ -399,10 +408,28 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
 end
 -- Optional sink and sinkA are fractions of the undisturbed thickness at
 -- B and A. fx,fy give the horizontal rolling direction (not velocity).
-function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,light,thickA,thickB,collect,sink,sinkA,fx,fy)
+function M.press(ax,ay,az,bx,by,bz,width,load,slip,dirty,maxSpan,light,thickA,thickB,collect,sink,sinkA,fx,fy,throw)
   M.beginTransfer(thickA)
-  local removed,placed=sweep(ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan,thickA,thickB,light,sink,sinkA,fx,fy)
-  return removed,placed,M.settle(removed,placed,collect)
+  local churn=sink and fx and fy and min(1,abs(throw or 0)) or 0
+  local removed,placed=sweep(ax,ay,az,bx,by,bz,width,load,slip,dirty,nil,nil,nil,maxSpan,thickA,thickB,light,sink,sinkA,fx,fy,churn)
+  local thrown=0
+  if churn>0 and removed-placed>.00001 then
+    -- Deposit a fan opposite the spinning tread's drive direction.
+    -- Split it around the rut and charge only the volume that fits.
+    local dist=(throw>0 and -1 or 1)*(.35+.56*churn)
+    local x,y=bx+fx*dist,by+fy*dist
+    local reach=.5*width+.12+.19*churn
+    local vol=(removed-placed)*.46*churn
+    for sign=-1,1,2 do
+      local across=sign*reach
+      local h=thickB or thickA or 1
+      thrown=thrown+M.bank(x-fy*across*.12,y+fx*across*.12,bz,
+        x-fy*across,y+fx*across,bz,.18+.18*churn,vol,min(.32,h*.82),dirty,h,h,'round')
+    end
+    placed=placed+thrown
+  end
+  local captured=M.settle(removed,placed,collect)
+  return removed,placed,captured,thrown
 end
 function M.push(ax,ay,az,bx,by,bz,cutA,cutB,dirty,transport,maxSpan,thickA,thickB)
   local removed=sweep(ax,ay,az,bx,by,bz,0.38,0,0,dirty,cutA,cutB,transport,maxSpan,thickA,thickB)

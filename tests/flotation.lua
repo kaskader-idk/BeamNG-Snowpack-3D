@@ -89,6 +89,22 @@ for _,fps in ipairs({5,12,30,120}) do
   assert(math.abs(lift-wide)<.004 and math.abs(drag-easy)<1)
 end
 assert(w.downForceRaw==0,'native load should be absent')
+assert(ge.diagnose().ploughArea==0)
+-- Frontal pressure is dissipative, bounded, and must disappear on
+-- leaving the drift, even while the tyre continues to bear weight.
+for dir=-1,1,2 do
+  vel.y,w.wheelSpeed=dir*10,dir*10
+  gfx(1/30)
+  vl.support({},.30)
+  for i=1,150 do step() end
+  local response=vl.tyreStatus()[0]
+  assert(response.push>400 and response.push<=2.35*mass)
+  assert(-force.y*dir>=response.push and response.drag>=response.push)
+  vl.support({},0)
+  for i=1,10 do step() end
+  assert(vl.tyreStatus()[0].push==0)
+end
+vel.y,w.wheelSpeed=0,0
 -- Power, counter-torque and braking must still work above the asphalt.
 for _,direction in ipairs({-1,1}) do
   w.wheelDir=direction
@@ -161,4 +177,12 @@ nodes[2],nodes[3]={pos=vec3(-.12,1,0)},{pos=vec3(.12,1,0)}
 tyres.start({[0]=w,[1]=rear},nodes,{[0]=250,[1]=250,[2]=150,[3]=150},800)
 local axles=tyres.status()
 assert(math.abs(axles[0].load-500*9.81)<.1 and math.abs(axles[1].load-300*9.81)<.1)
+for _,direction in ipairs({-1,1}) do
+  vel.y=direction*5
+  for _,speed in ipairs({0,3,5,12}) do
+    w.wheelSpeed=speed*direction
+    local _,_,_,_,_,spin=tyres.describe(0,w)
+    assert(spin==direction*math.max(0,speed-5),'braking vs driven slip')
+  end
+end
 return string.format('PASS 400 kg corner, narrow/wide lift %.3f/%.3f m, drag narrow/wide/shallow %.0f/%.0f/%.0f N, power, braking, lift-off, resets and 5-120 FPS',narrow,wide,deep,easy,shallow)

@@ -3,12 +3,22 @@
 local M={}
 local abs,max,min,sqrt=math.abs,math.max,math.min,math.sqrt
 local tyres,active,elapsed,age={},false,0,1
+local plough,target,ploughAge=0,0,1
 local function finite(n)
   return type(n)=='number' and n > -1e7 and n < 1e7
 end
 
 function M.reset()
   tyres,active,elapsed,age={},false,0,1
+  plough,target,ploughAge=0,0,1
+end
+
+-- Cross-section of snow actually pushed by the body (m²). Divide the
+-- resulting pressure load among the wheels by their static weight share.
+function M.setPlough(section,mass)
+  ploughAge=0
+  target=finite(section) and mass>0 and max(0,min(.002,section/mass)) or 0
+  if target==0 then plough=0 end
 end
 
 -- Distribute the vehicle's weight using its resting centre of mass and
@@ -64,13 +74,15 @@ function M.describe(i,w)
   if not eligible(t,w) then return end
   local fx,fy=direction(obj:getNodePosition(w.node1),obj:getNodePosition(w.node2),obj:getDirectionVector())
   if not fx then return end
-  local vel=obj:getVelocity()
-  local slip=abs(w.wheelSpeed-fx*vel.x-fy*vel.y)
-  return t.load,slip,w.radius,fx,fy
+  local a,b=obj:getNodeVelocityVector(w.node1),obj:getNodeVelocityVector(w.node2)
+  local slip=w.wheelSpeed-.5*(fx*(a.x+b.x)+fy*(a.y+b.y))
+  -- Locked or braked tyres skid, but the tread is not digging under power.
+  local spin=w.wheelSpeed*slip>0 and min(abs(slip),abs(w.wheelSpeed)) or 0
+  return t.load,abs(slip),w.radius,fx,fy,w.wheelSpeed<0 and -spin or spin
 end
 
 local function clear(t)
-  t.bed,t.normal,t.traction,t.drag,t.shear=nil,0,0,0,0
+  t.bed,t.normal,t.traction,t.drag,t.shear,t.push=nil,0,0,0,0,0
   t.force:set(0,0,0)
 end
 function M.receive(beds,mode)
@@ -112,7 +124,12 @@ local function contact(t,w,p,f)
   local damping=1.38*relative/sqrt(9.81*travel)
   local support=dz>0 and max(0,min(t.capacity,2.15-1.6*max(0,relative),dz/travel-damping)) or 0
   local normal=t.load*support
-  local rolling=t.load*t.rr*min(1,max(0,(speed-.025)/.85))*min(1,max(0,(dz+.025)/.025))
+  -- Crushing the front of a drift costs force even at walking pace.
+  -- The momentum imparted to loose snow grows with speed squared.
+  local motion=min(1,max(0,(speed-.025)/.85))*min(1,max(0,(dz+.025)/.025))
+  local push=t.load/9.81*min(2.35,plough*(2650+38*speed*speed))*motion
+  local rolling=t.load*t.rr*motion+push
+  t.push=push
   local k=rolling/max(.01,speed)
   t.normal,t.drag,t.fx,t.fy=normal,rolling,fx,fy
   t.rx,t.ry=-vx*k-t.gx*normal,-vy*k-t.gy*normal
@@ -121,6 +138,9 @@ end
 
 function M.step(dt)
   if not active or dt<=0 then return end
+  ploughAge=ploughAge+dt
+  if ploughAge>.215 then target,plough=0,0 end
+  plough=plough+(target-plough)*dt/(.045+dt)
   age,elapsed=age+dt,elapsed+dt
   if age>.215 or not (playerInfo and playerInfo.firstPlayerSeated) then
     for _,t in pairs(tyres) do clear(t) end
@@ -167,7 +187,7 @@ end
 function M.status()
   local out={}
   for i,t in pairs(tyres) do
-    out[i]={load=t.load,normal=t.normal,traction=t.traction,drag=t.drag,sink=t.sink,bed=t.bed}
+    out[i]={load=t.load,normal=t.normal,traction=t.traction,drag=t.drag,push=t.push or 0,sink=t.sink,bed=t.bed}
   end
   return out
 end

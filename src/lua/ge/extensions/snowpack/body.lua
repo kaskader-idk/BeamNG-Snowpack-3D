@@ -51,13 +51,13 @@ local function fillEdge(p,q,dirty,span,blade,sill)
       or (not blade and width<.24)
       or abs(b.h-d.h)>.7 or abs(a.h-c.h)>.7
       or offset > (blade and 2.4 or .7) then return 0 end
-  local n = min(22,math.ceil(sqrt((b.x-d.x)^2+(b.y-d.y)^2)/.23))
+  local n = min(22,math.ceil(sqrt((b.cx-d.cx)^2+(b.cy-d.cy)^2)/(blade and .23 or .20)))
   local moved = 0
   for i=1,n-1 do
     local t=i/n
     moved = moved + field.push(
-      lerp(a.x,c.x,t),lerp(a.y,c.y,t),lerp(a.h,c.h,t),
-      lerp(b.x,d.x,t),lerp(b.y,d.y,t),lerp(b.h,d.h,t),
+      lerp(a.cx,c.cx,t),lerp(a.cy,c.cy,t),lerp(a.h,c.h,t),
+      lerp(b.cx,d.cx,t),lerp(b.cy,d.cy,t),lerp(b.h,d.h,t),
       lerp(a.cut,c.cut,t),lerp(b.cut,d.cut,t),dirty,true,span,
       lerp(a.thick,c.thick,t),lerp(b.thick,d.thick,t))
   end
@@ -74,12 +74,12 @@ local function floorGap(left,right,l,r,dirty)
     max(abs(l.side-left.side),abs(r.side-right.side))>.75 or
     max(abs(a.h-c.h),abs(b.h-d.h))>.7 or
     max(l.along-left.along,r.along-right.along)>3.5 then return 0 end
-  local n=math.ceil(max(w1,w2)/.23)
+  local n=math.ceil(max(w1,w2)/.20)
   local moved=0
-  for i=1,n-1 do
+  for i=0,n do
     local t=i/n
-    moved=moved+field.push(lerp(a.x,b.x,t),lerp(a.y,b.y,t),lerp(a.h,b.h,t),
-      lerp(c.x,d.x,t),lerp(c.y,d.y,t),lerp(c.h,d.h,t),
+    moved=moved+field.push(lerp(a.cx,b.cx,t),lerp(a.cy,b.cy,t),lerp(a.h,b.h,t),
+      lerp(c.cx,d.cx,t),lerp(c.cy,d.cy,t),lerp(c.h,d.h,t),
       lerp(a.cut,b.cut,t),lerp(c.cut,d.cut,t),dirty,true,5,
       lerp(a.thick,b.thick,t),lerp(c.thick,d.thick,t))
   end
@@ -97,13 +97,22 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor,collect)
     if not back or p.along<back.along then back=p end
   end
   table.sort(parts,bySide)
+  -- The outer probes already sit at the sill. Keep most of their
+  -- 12 cm cutting radius inside the vehicle, while the bank still
+  -- follows the measured outer edge. Never shorten a plough blade.
+  local low,high=parts[1].side,parts[n].side
+  local inset=blade and 0 or min(.08,.2*(high-low))
+  for _,p in ipairs(parts) do
+    local offset=max(low+inset,min(high-inset,p.side))-p.side
+    p.b.cx,p.b.cy=p.b.x+sx*offset,p.b.y+sy*offset
+  end
   field.beginTransfer(depth,blade)
   local total, pushes, dx, dy = 0,0,0,0
   for i,p in ipairs(parts) do
     local a,b = p.a,p.b
     dx,dy = dx+b.x-a.x,dy+b.y-a.y
     if p.push then
-      total = total + field.push(a.x,a.y,a.h,b.x,b.y,b.h,a.cut,b.cut,dirty,true,span,a.thick,b.thick)
+      total = total + field.push(a.cx,a.cy,a.h,b.cx,b.cy,b.h,a.cut,b.cut,dirty,true,span,a.thick,b.thick)
       pushes = pushes+1
     end
     if i>1 then
@@ -177,26 +186,29 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor,collect)
   end
   -- First roll a wave ahead of the actual leading edge. On the next
   -- pass the blade picks this snow up again, so it travels with the tip.
-  local carried = total * (blade and .84 or .57)
+  local carried = total * (blade and .91 or .81)
   local ahead = forward>=0 and 1 or -1
   local tip = ahead>0 and front or back
   local radius = blade and min(1.25,.48+depth*.7) or min(.94,.28+depth*.56)
   local cap = blade and min(.38,depth*1.35) or min(.31,depth*1.1)
   local shoulder = blade and max(0,min(.22,(depth-.35)*.3)) or 0
-  local offset = (blade and .25 or .23)+radius+shoulder
+  -- The inner slope of a side bank starts at the sill. Ploughs still
+  -- need room for the blade bevel, especially on the inside of a turn.
+  local offset = blade and .25+radius+shoulder or radius*.75
   if n==1 then radius,offset,cap=.15,.32,min(.18,.37*depth) end
   local placed,wave=0,0
   local width=hi.side-lo.side
   if width>.2 and width<=(blade and 5 or 2.85) and slide<.95 then
-    local r=min(.62,.27+.33*depth)
-    local dist=ahead*(.17+.77*r+shoulder)
-    local volume=carried*(1-slide)*(blade and .37 or .28)
+    local r=min(.83,.37+.47*depth)
+    local dist=ahead*((blade and .12 or .045)+.78*r+.4*shoulder)
+    local volume=carried*(1-slide)*(blade and .62 or .67)
+    local crest=blade and cap or min(.50,depth*1.35)
     local function roll(a,b,share)
       local u,v=tip.along+dist,tip.along+dist
       if blade then u,v=a.along+dist,b.along+dist end
       wave=wave+field.bank(sx*a.side+fx*u,sy*a.side+fy*u,a.b.h,
-        sx*b.side+fx*v,sy*b.side+fy*v,b.b.h,r,volume*share,cap*.82,dirty,
-        a.b.thick,b.b.thick,blade and 'round' or .32)
+        sx*b.side+fx*v,sy*b.side+fy*v,b.b.h,r,volume*share,crest,dirty,
+        a.b.thick,b.b.thick,'round')
     end
     if blade and tip.side-lo.side>.1 and hi.side-tip.side>.1 then
       roll(lo,tip,(tip.side-lo.side)/width)
@@ -235,6 +247,9 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor,collect)
     spill(front,fx*offset,fy*offset,share,cap)
   end
   actor.placed=actor.placed+placed+wave
+  -- Use the measured travel of this section, not speed or packet
+  -- cadence. Only snow actually carried into the wave or banks counts.
+  actor.area=actor.area+(placed+wave)*n/len
   actor.captured=actor.captured+field.settle(total,placed+wave,collect)
   return pushes
 end
@@ -244,12 +259,13 @@ function M.receive(packet, depth, dirty, simClock, vehicleId, intercept)
   local actor=vehicles[key]
   if type(packet)~='table' or #packet>160 or #packet%4~=0 or not finite(depth) or depth<=0 then
     if actor then actor.paths={} end
-    return 0,{}
+    return 0,{},0
   end
   if not actor then
     actor={paths={},pushes=0,removed=0,placed=0,front=0,captured=0}
     vehicles[key]=actor
   end
+  actor.area=0
   local spring=finite(packet.spring) and min(1,max(0,packet.spring)) or 0
   local paths,support=actor.paths,{}
   local current, body, blade = {}, {}, {}
@@ -294,7 +310,7 @@ function M.receive(packet, depth, dirty, simClock, vehicleId, intercept)
           -- Even if the endpoint falls in an existing rut, a moving part
           -- can cross a strip of untouched snow between two observations.
           push = touches or (not old and cut>0) or (old and dist2 >= 0.035^2 and max(cut,old.cut)>0)
-          b = {x=x,y=y,h=h,cut=cut,thick=thick,time=simClock}
+          b = {x=x,y=y,cx=x,cy=y,h=h,cut=cut,thick=thick,time=simClock}
         end
         current[id] = b
         if push or b.cut>0 then
@@ -313,7 +329,7 @@ function M.receive(packet, depth, dirty, simClock, vehicleId, intercept)
                + moveGroup(body,false,fx,fy,depth,dirty,span,actor,intercept and collect)
   if intercept and not called then collect(0) end
   actor.paths, actor.pushes, count = current, actor.pushes+pushes, count+pushes
-  return pushes,support
+  return pushes,support,actor.area
 end
 
 return M

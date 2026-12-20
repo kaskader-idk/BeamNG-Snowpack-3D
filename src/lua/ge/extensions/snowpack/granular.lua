@@ -6,6 +6,7 @@ local M={}
 local floor,min,max,abs=math.floor,math.min,math.max,math.abs
 local block,limit,period=5,768,1/30
 local depthAt,queued,qx,qy,head,count,time,shifted
+local hull,held,holdAge
 local function enqueue(x,y)
   local k=field.key(x,y)
   if queued[k] or count==limit then return end
@@ -22,9 +23,45 @@ end
 function M.reset(sample)
   depthAt,queued,qx,qy=sample,{},{},{}
   head,count,time,shifted=0,0,0,0
+  hull,held,holdAge=nil,{},0
   field.onChange(sample and wake)
 end
-function M.stats() return count,shifted end
+function M.stats() return count or 0,shifted or 0 end
+
+-- A sill holds back the bank until it passes. Sleep on blocked faces
+-- instead of continuously pushing powder through a parked vehicle.
+-- Use projected world coordinates in cells, including while reversing.
+function M.hold(packet,heights)
+  if not depthAt then return end
+  local nextHull
+  if packet and heights and next(heights) and type(packet.fx)=='number' and type(packet.fy)=='number' then
+    local fx,fy=packet.fx,packet.fy
+    local len=math.sqrt(fx*fx+fy*fy)
+    if len>.1 then
+      fx,fy=fx/len,fy/len
+      local l,r,a,b=math.huge,-math.huge,math.huge,-math.huge
+      for i=1,#packet,4 do
+        local id=packet[i]
+        if heights[id] and id>=0 and type(packet[i+1])=='number' and type(packet[i+2])=='number' then
+          local x,y=packet[i+1]/field.step,packet[i+2]/field.step
+          local u,v=x*fx+y*fy,y*fx-x*fy
+          l,r,a,b=min(l,u),max(r,u),min(a,v),max(b,v)
+        end
+      end
+      if l<=r and r-l<250 and b-a<60 then
+        nextHull={fx=fx,fy=fy,x=(l+r)*.5,y=(a+b)*.5,rx=(r-l)*.5+.55,ry=(b-a)*.5+.35}
+      end
+    end
+  end
+  holdAge=0
+  if hull and nextHull and abs(nextHull.fx-hull.fx)<.00001 and abs(nextHull.fy-hull.fy)<.00001
+      and abs(nextHull.x-hull.x)+abs(nextHull.y-hull.y)+abs(nextHull.rx-hull.rx)+abs(nextHull.ry-hull.ry)<.2 then return end
+  hull=nextHull
+  for k,x in pairs(held) do
+    enqueue(x,k-field.key(x,0))
+    held[k]=nil
+  end
+end
 
 -- A shedding packet already has a ballistic landing point. Spread its
 -- volume over the four surrounding samples on the same exposed deck.
@@ -64,22 +101,33 @@ end
 
 -- Work in metres, not fractions. Otherwise a 30 cm bank spilling into a
 -- shallow rut or a partly ploughed road would lose mass at the interface.
-local base,depth,value,top,free,hard,change={},{},{},{},{},{},{}
+local base,depth,value,top,free,hard,change,inside={},{},{},{},{},{},{},{}
+local blocked
 local function flux(a,b)
   if not top[a] or not top[b] or (value[a]==0 and value[b]==0) then return end
   if top[a]<top[b] then a,b=b,a end
   if free[a]<=0 then return end
-  local excess=top[a]-top[b]-field.step*(.82+hard[a])
+  -- Fresh, undercut powder collapses at a shallower angle than packed
+  -- snow. Do not erode an untouched hillside just because of its grade.
+  local rest=field.step*(.56+hard[a])
+  local excess=top[a]-top[b]-max(rest,base[a]-base[b])
   if excess<.003 then return end
+  if inside[b] then blocked=true return end
   -- Four faces share the mobile layer. Bound the total outflow and
   -- prevent a small column on a steep step from draining in one tick.
-  local h=min(.19*excess,.245*free[a],.036)
+  local h=min(.245*excess,.245*free[a],.073)
   if h<.0004 then return end
   change[a],change[b]=change[a]-h,change[b]+h
   shifted=shifted+h*field.step^2
 end
 local function relax(x,y,dirty)
   local size=block+1
+  blocked=false
+  local u,v
+  if hull then
+    u,v=x*hull.fx+y*hull.fy-hull.x,y*hull.fx-x*hull.fy-hull.y
+    if abs(u)>hull.rx+8 or abs(v)>hull.ry+8 then u=nil end
+  end
   for j=0,block do
     for i=0,block do
       local k=j*size+i
@@ -90,9 +138,12 @@ local function relax(x,y,dirty)
         base[k],depth[k],value[k],top[k]=z,d,v,z+d*(1+v)
         -- Compression and burial increase cohesion. Only the upper
         -- layer or newly piled material can spill back into a track.
-        hard[k]=min(1.65,packed*1.5+max(0,-v)*1.3)
-        free[k]=max(0,d*(v-min(bed or 0,-max(.08,.38-.25*packed))))
+        -- A loose bank can roll over an older, denser base. Do not
+        -- make the whole face rigid when the first tyre compacted it.
+        hard[k]=min(.55,packed*.36+max(0,-v)*.38)
+        free[k]=max(0,d*(v-min(bed or 0,-max(.10,.68-.30*packed))))
       end
+      inside[k]=u and abs(u+i*hull.fx+j*hull.fy)<=hull.rx and abs(v+j*hull.fx-i*hull.fy)<=hull.ry
     end
   end
   for j=0,block-1 do
@@ -102,6 +153,7 @@ local function relax(x,y,dirty)
       flux(k,k+size)
     end
   end
+  if blocked then held[field.key(x/block,y/block)]=x/block end
   for j=0,block do
     for i=0,block do
       local k=j*size+i
@@ -114,6 +166,10 @@ local function relax(x,y,dirty)
 end
 function M.update(dt,dirty)
   if not depthAt or dt<=0 then return end
+  if hull then
+    holdAge=holdAge+dt
+    if holdAge>.36 then M.hold() end
+  end
   if count==0 then time=0 return end
   time=min(4*period,time+dt)
   while time>=period do

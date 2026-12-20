@@ -25,6 +25,16 @@ Die Erweiterung speichert die eigenen Optionen in `settings/snowpack3D.json` im 
 
 ## Was simuliert wird
 
+### Schneestau und Durchdrehen (#22)
+
+Der Schnee staut sich beim Vorwärtsfahren vor der Stoßstange, beim Rückwärtsfahren am Heck. Die Mod reserviert dafür Kontaktpunkte an beiden Fahrzeugenden. Sie schätzt den zusätzlichen Fahrwiderstand aus dem pro Meter verschobenen Schnee und der Geschwindigkeit. Bei gleichem Fahrzeug kostet eine tiefe, frische Schicht dadurch mehr Kraft als eine geräumte Spur. Der Anteil für das Schieben ist auf 2,35 m/s² begrenzt. `snowpackLayer.setDrag(0)` schaltet auch diesen Anteil aus.
+
+An den Schwellern bleibt der Schnee dicht am Fahrzeug. Solange die tiefen Karosseriepunkte des Spielerfahrzeugs die Spur belegen, halten sie das seitliche Nachrutschen auf. Hinter dem Heck läuft lockerer Schnee von beiden Seiten in die Spur. Die Mod schätzt den Umriss aus den aktiven JBeam-Punkten. Bei ungewöhnlichen oder stark verformten Karosserien kann der Abstand zum sichtbaren Blech abweichen.
+
+Ein durchdrehendes Rad gräbt sich mit der Zeit tiefer ein. Ein Teil des Aushubs landet fächerförmig entgegen der Antriebsrichtung. Ist die Stelle ausgeräumt, muss erst neuer Schnee nachrutschen. Blockierte und abgehobene Räder lösen keinen zusätzlichen Auswurf aus.
+
+In **GE Lua** schreibt `snowpackLayer.diagnose()` eine Zusammenfassung ins Log. `frontVolume` summiert den in die Bugwelle geschobenen Schnee in m³, einschließlich mehrfach verschobener Mengen. `ploughArea` gibt den zuletzt verschobenen Querschnitt in m² an. `tyreVolume.thrown` ist der ausgeworfene Anteil von `tyreVolume.banks`. In **Vehicle Lua** enthält `snowpackWheels.tyreStatus()` pro Rad den Schubwiderstand `push` in Newton. Er ist in `drag` enthalten.
+
 ### Fahren auf der Schneedecke (#21)
 
 Am Spielerfahrzeug kann die Schneedecke die Räder tragen, wenn sie den festen Untergrund bereits verlassen haben. Als Ausgangswert verteilt die Mod die Masse der Fahrzeugknoten auf die Achsen. Aus Radlast, Reifenbreite und Radius schätzt sie anschließend den Bodendruck. Ein breiter Reifen sinkt bei gleicher Last weniger ein. Beim Durchdrehen gräbt er sich tiefer ein. Vor einem Reifen kostet das Verschieben von frischem Schnee mehr Kraft als die Fahrt in einer bereits verdichteten Spur.
@@ -79,7 +89,7 @@ PowerShell 7 im Projektordner verwenden. Der Build benötigt keine Spielinstalla
 ./tools/Test.ps1 -Game 'D:/SteamLibrary/steamapps/common/BeamNG.drive'
 ```
 
-Die Tests verwenden LuaJIT und für den Menütest Node.js. Die Pfade können über `-LuaJit`, alternativ `-LuaLibrary` für eine lokale LuaJIT-DLL, und `-Node` gesetzt werden. Der vollständige Lauf liest die Vektorbibliothek und das serienmäßige MD-Series-Schild aus der lokalen Installation. Er startet das Spiel nicht. Die zehn eigenständigen Lua-Tests funktionieren ohne Spieldaten. Alternativ sucht `sh tools/lua5.1-test.sh` nach LuaJIT oder Lua 5.1. Mit gesetztem `BEAMNG_HOME` führt es auch die Tests mit der Vektorbibliothek aus. Die konkrete Seriengeometrie des Pflugs und das Menü prüft der PowerShell-Lauf.
+Die Tests verwenden LuaJIT und für den Menütest Node.js. Die Pfade können über `-LuaJit`, alternativ `-LuaLibrary` für eine lokale LuaJIT-DLL, und `-Node` gesetzt werden. Der vollständige Lauf liest die Vektorbibliothek und das serienmäßige MD-Series-Schild aus der lokalen Installation. Er startet das Spiel nicht. Die 14 eigenständigen Lua-Tests funktionieren ohne Spieldaten. Alternativ sucht `sh tools/lua5.1-test.sh` nach LuaJIT oder Lua 5.1. Mit gesetztem `BEAMNG_HOME` führt es auch die Tests mit der Vektorbibliothek aus. Die konkrete Seriengeometrie des Pflugs und das Menü prüft der PowerShell-Lauf.
 
 ## Entwicklung
 
