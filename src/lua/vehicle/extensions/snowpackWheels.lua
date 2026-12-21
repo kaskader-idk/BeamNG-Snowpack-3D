@@ -1,4 +1,4 @@
--- Snowpack: live tyre and underside samples, powder drag and soft support.
+-- Snowpack: live tyre and body samples, powder drag and soft support.
 local M = {}
 local playerPeriod, timeout = 1 / 60, 0.18
 local active, anyGround, untilSample, age, idleWheels = false, false, 0, timeout, false
@@ -6,6 +6,7 @@ local snow, touching, strength = {}, {}, {}
 local abs, min, max, sqrt = math.abs, math.min, math.max, math.sqrt
 local underside, bodyTimer, bodySent, parked, lastSteering = {}, 0, false, false, nil
 local propNodes
+local shell, tilted, supportCount
 local remote, mass, footprint, spring, nodeMass, ids = false, 0, 0, nil, {}, {}
 local supports, supportAge = {}, 1
 local covered, gripMode, fallback, slippery = {}, nil, {}, {}
@@ -94,6 +95,36 @@ local function propEnvelope(nodes, floorIds)
     end end end
   end
   return probes
+end
+
+-- Keep an envelope of real collision nodes on all six sides. Internal
+-- nodes, wheels and special cutting edges must not fill a roof or door.
+-- At most 2*(5*8+5*8+5*5) candidates even for a dense vehicle mod.
+local function makeShell(nodes)
+  local result={points={},bins={},blades={},active={}}
+  local function face(u,w,d,cols,rows)
+    local x0,y0,x1,y1=math.huge,math.huge,-math.huge,-math.huge
+    for _,node in ipairs(nodes) do
+      local x,y=node.pos[u],node.pos[w]
+      x0,x1,y0,y1=min(x0,x),max(x1,x),min(y0,y),max(y1,y)
+    end
+    local low,high={},{}
+    local sx,sy=(cols-.001)/max(.01,x1-x0),(rows-.001)/max(.01,y1-y0)
+    for _,node in ipairs(nodes) do
+      local p=node.pos
+      local k=math.floor((p[u]-x0)*sx)+cols*math.floor((p[w]-y0)*sy)
+      local a,b=low[k],high[k]
+      if not a or p[d]<a.pos[d] or (p[d]==a.pos[d] and node.cid<a.cid) then low[k]=node end
+      if not b or p[d]>b.pos[d] or (p[d]==b.pos[d] and node.cid<b.cid) then high[k]=node end
+    end
+    for _,grid in ipairs({low,high}) do
+      for _,node in pairs(grid) do result.points[node.cid]={id=node.cid} end
+    end
+  end
+  face('x','y','z',5,8)
+  face('z','y','x',5,8)
+  face('x','z','y',5,5)
+  return result
 end
 
 -- Select low, collidable JBeam nodes once in vehicle-local rest coordinates.
@@ -199,7 +230,13 @@ local function findUnderside()
       if #result>=budget or node.z>limit then break end
       take(node)
     end
-    if prop and #blade==0 then propNodes=propEnvelope(collidable,result) end
+    if prop and #blade==0 then propNodes=propEnvelope(collidable,result)
+    elseif not prop and obj.getDirectionVectorUp then
+      shell=makeShell(collidable)
+      for _,id in ipairs(result) do
+        if id<0 then shell.blades[#shell.blades+1]=id end
+      end
+    end
   end
   for _,cid in ipairs(result) do ids[cid] = cid<0 and -1-cid or cid end
   return result
@@ -264,8 +301,49 @@ local function sampleProp()
   for id in pairs(supports) do if not ids[id] then supports[id]=nil end end
 end
 
+-- Project live positions (including damage) onto the horizontal plane.
+-- On each line of sight from below only the lowest node can bear on snow.
+-- Keep the same 40-contact packet budget, including any plough.
+local function sampleShell(dir,up)
+  local fx,fy=dir.x,dir.y
+  if fx*fx+fy*fy<.20 then fx,fy=up.x,up.y end
+  local len=max(.001,sqrt(fx*fx+fy*fy))
+  fx,fy=fx/len,fy/len
+  local x0,y0,x1,y1=math.huge,math.huge,-math.huge,-math.huge
+  local cols,rows=5,math.floor((40-#shell.blades)/5)
+  local bins=shell.bins
+  for cid in pairs(shell.active) do shell.active[cid]=nil end
+  for i=1,cols*rows do bins[i]=nil end
+  for id,n in pairs(shell.points) do
+    local p=obj:getNodePosition(id)
+    n.valid=p and p:squaredLength()<1600
+    if n.valid then
+      n.x,n.y,n.z=p.x,p.y,p.z
+      n.side,n.along=fx*n.y-fy*n.x,fx*n.x+fy*n.y
+      x0,x1=min(x0,n.side),max(x1,n.side)
+      y0,y1=min(y0,n.along),max(y1,n.along)
+    end
+  end
+  local sx,sy=(cols-.001)/max(.01,x1-x0),(rows-.001)/max(.01,y1-y0)
+  for _,n in pairs(shell.points) do
+    if n.valid then
+      local k=1+math.floor((n.side-x0)*sx)+cols*math.floor((n.along-y0)*sy)
+      local other=bins[k]
+      if not other or n.z<other.z or (n.z==other.z and n.id<other.id) then bins[k]=n end
+    end
+  end
+  return bins,cols*rows,fx,fy
+end
+
 local function still(vel)
   if vel:squaredLength() >= .03^2 then return false end
+  if shell and obj.getNodeVelocityVector then
+    -- Rolling in place can leave the reference point nearly stationary.
+    for i=1,min(4,#underside) do
+      local u=obj:getNodeVelocityVector(ids[underside[i]])
+      if u and u:squaredLength()>.01 then return false end
+    end
+  end
   if propNodes and obj.getNodeVelocityVector then
     -- A prop turning around its centre has little translational velocity.
     for i=1,min(2,#propNodes) do
@@ -289,6 +367,14 @@ local function still(vel)
 end
 
 local parts={}
+local function emit(n,cid,p,origin)
+  local x,y,z=p.x+origin.x,p.y+origin.y,p.z+origin.z
+  if finite(x) and finite(y) and finite(z) then
+    n=n+1
+    parts[n]=string.format("%d,%.4f,%.4f,%.4f",cid,x,y,z)
+  end
+  return n
+end
 local function sampleBody(dt,vel,stationary,wake)
   if not propNodes and #underside == 0 then return end
   local rate=spring and spring>0 and 1/20 or stationary and .20
@@ -302,24 +388,40 @@ local function sampleBody(dt,vel,stationary,wake)
     if spring and spring>0 then bodyTimer=min(bodyTimer,1/20) end
   end
   local origin,n=obj:getPosition(),0
-  for _, point in ipairs(underside) do
-    local cid = propNodes and point.id or point
-    local p = propNodes and point or obj:getNodePosition(cid<0 and -1-cid or cid)
-    if p and (propNodes or p:squaredLength() < 1600) then
-      local x,y,z=p.x+origin.x,p.y+origin.y,p.z+origin.z
-      if finite(x) and finite(y) and finite(z) then
-        n=n+1
-        parts[n] = string.format("%d,%.4f,%.4f,%.4f",cid,x,y,z)
-      end
+  local dir=obj.getDirectionVector and obj:getDirectionVector()
+  local up=shell and obj:getDirectionVectorUp()
+  -- Hysteresis keeps normal road camber and suspension travel on the
+  -- cheaper floor sampler. No extra node scans during ordinary driving.
+  local useShell=up and dir and up.z<(tilted and .90 or .82)
+  if tilted~=useShell then supports={} tilted=useShell end
+  local fx,fy=dir and dir.x,dir and dir.y
+  for _, point in ipairs(tilted and shell.blades or underside) do
+    if propNodes then n=emit(n,point.id,point,origin)
+    else
+      local p=obj:getNodePosition(ids[point])
+      if p and p:squaredLength()<1600 then n=emit(n,point,p,origin) end
     end
   end
-  local dir
+  if tilted then
+    local bins,total
+    bins,total,fx,fy=sampleShell(dir,up)
+    for i=1,total do
+      local point=bins[i]
+      if point then
+        n=emit(n,point.id,point,origin)
+        shell.active[point.id]=point.id
+      end
+    end
+    for id in pairs(supports) do
+      if not shell.active[id] and not ids[-1-id] then supports[id]=nil end
+    end
+  end
+  supportCount=n
   if n>0 then
     if spring then n=n+1 parts[n]=string.format("spring=%.4f",spring) end
-    dir = obj.getDirectionVector and obj:getDirectionVector()
-    if dir and finite(dir.x) and finite(dir.y) then
+    if finite(fx) and finite(fy) then
       n=n+1
-      parts[n] = string.format("fx=%.5f,fy=%.5f",dir.x,dir.y)
+      parts[n] = string.format("fx=%.5f,fy=%.5f",fx,fy)
     end
     if finite(vel.x) and finite(vel.y) then
       n=n+1
@@ -387,6 +489,7 @@ local function reset()
   send(next(touching) and "",nil,bodySent and "")
   for index in pairs(fallback) do releaseGrip(index,wheels and wheels.wheels and wheels.wheels[index]) end
   covered,supports,supportAge = {},{},1
+  tilted,supportCount=nil,0
   bodyTimer, parked, lastSteering = 0, false, nil
   touching, strength, untilSample, age, idleWheels = {}, {}, 0, timeout, false
   if useTyres and wheels and wheels.wheels then tyres.start(wheels.wheels,v.data.nodes,nodeMass,mass) end
@@ -401,6 +504,7 @@ function M.setActive(enabled,acceptAllGround,nonPlayer)
   reset()
   active, anyGround, remote = enabled, acceptAllGround, nonPlayer
   mass,footprint,spring,nodeMass,ids,propNodes = 0,0,nil,{},{},nil
+  shell=nil
   underside = active and findUnderside() or {}
   if active and anyGround and not remote and mass>0 and wheels and wheels.wheels and next(wheels.wheels)
     and enablePhysicsStepHook and obj.applyForceVector and obj.getNodeVelocityVector and obj.getDirectionVector then
@@ -446,7 +550,8 @@ function M.support(heights,section)
   supports,supportAge={},0
   if type(heights)~="table" then return end
   for cid,h in pairs(heights) do
-    local id=ids[cid]
+    local id
+    if tilted and finite(cid) and cid>=0 then id=shell.active[cid] else id=ids[cid] end
     if id and nodeMass[id] and finite(h) then supports[id]=h end
   end
 end
@@ -454,13 +559,13 @@ end
 local function supportForces(dt,origin,vel)
   local fresh=supportAge<timeout
   supportAge=supportAge+dt
-  if not fresh or not next(supports) or #underside==0 then return end
+  if not fresh or not next(supports) or supportCount==0 then return end
   -- Cover slow graphics ticks for broad, light props. Keep the original
   -- short impulse for chassis nodes and never extrapolate across a stall.
   local floating=spring and spring>0
   local duration=min(dt,floating and .125 or .055)
   local z=(origin or obj:getPosition()).z
-  local reference=mass/#underside
+  local reference=mass/supportCount
   local lift=spring and min(20,footprint*1700/mass) or 1.4
   for id,h in pairs(supports) do
     local point=obj:getNodePosition(id)
