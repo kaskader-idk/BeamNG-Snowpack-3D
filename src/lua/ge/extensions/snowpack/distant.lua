@@ -14,13 +14,13 @@ local disturbed={}
 local head,cx,cy,ox,oy,ax,ay,az,range=1
 local radius=190
 local depth,material,stage,drop
-local recoat=false
+local recoat,cruising=false,false
 local upWorld=vec3(0,1,0)
 
 function M.reset()
   tiles,pools,queue,tracks={},{},{},{}
   disturbed={}
-  recoat=false
+  recoat,cruising=false,false
   head,cx,cy,ox,oy,ax,ay,az,range=1
 end
 function M.setDepth(metres)
@@ -65,6 +65,7 @@ local function sample(t,n,pz)
   local base,powder,cells={},{},{}
   local dirt,roof=roads.enabled() and {} or nil,nil
   local k,step=0,block/n
+  local lo,hi=math.huge,-math.huge
   for j=0,n do
     local y=t.y+j*step
     for i=0,n do
@@ -76,10 +77,11 @@ local function sample(t,n,pz)
       if dirt then dirt[k]=amount or 0 end
       if upper then roof=roof or {} roof[k]=upper end
       base[k]=h
+      if h then lo,hi=min(lo,h),max(hi,h) end
       powder[k]=depth*mask
     end
   end
-  local _,broken=surface.repair(base,powder,cells,n,step,t.x,t.y,depth,dirt)
+  local misses,broken=surface.repair(base,powder,cells,n,step,t.x,t.y,depth,dirt)
   surface.scatter(base,powder,n,step,t.x,t.y,depth)
   if broken and step<=.81 then surface.soften(base,powder,n,step) end
   t.contour=broken and contour.sample(base,cells,n,step,t.x,t.y,nil,powder)
@@ -88,6 +90,7 @@ local function sample(t,n,pz)
   if broken and not t.contour then t.shiftX,t.shiftY=edges.round(base,powder,cells,n,step,t.x,t.y) end
   t.dirt,t.roof,t.sampleDepth=dirt,roof,depth
   t.base,t.powder,t.cells,t.n,t.lastZ=base,powder,cells,n,pz
+  t.flat=n==16 and misses==0 and not (broken or roof or dirt) and hi-lo<.25
 end
 
 local function render(t)
@@ -203,7 +206,10 @@ local function plan(px,py,pz,fx,fy)
             local t=old[k] or {bx=i,by=j,x=i*block,y=j*block,distant=true}
             old[k]=nil
             tiles[k]=t
-            local near=d<29 or (t.n==32 and d<40)
+            -- Defer refining a flat background already covered by the
+            -- detailed moving patch. Keep relief, roofs and road masks,
+            -- and never downgrade an existing high-resolution block here.
+            local near=(d<29 and not (cruising and t.flat)) or (t.n==32 and d<40)
             t.want=near and 32 or (d<68 or (t.n==16 and d<82)) and 16 or 8
             local faded=d>range*0.66-24
             t.reprobe=d<30 and t.n and math.abs(pz-(t.lastZ or pz))>4
@@ -225,15 +231,23 @@ local function plan(px,py,pz,fx,fy)
   table.sort(queue,function(a,b) return a.priority<b.priority end)
 end
 
-function M.update(px,py,pz,tx,ty,frame,busy)
+function M.update(px,py,pz,tx,ty,frame,busy,leadSquared)
   if radius<=0 then return end
-  local changed=cx~=tx or cy~=ty
+  -- The smoothed look-ahead tracks about 0.24 s of motion. Two
+  -- thresholds keep a fluctuating frame rate from replanning every tick.
+  local fast=(leadSquared or 0)>(cruising and 3.6^2 or 4.8^2)
+  if fast~=cruising then cruising,ox=fast,nil end
+  local changed=cx~=tx or cy~=ty or not ox
   if changed or frame%8==0 then
     local fx,fy=focus(px,py,pz)
     if not ox or (recoat and head>#queue) or (px-ox)^2+(py-oy)^2>12^2 or (fx-ax)^2+(fy-ay)^2>12^2
        or abs(pz-az)>5 then plan(px,py,pz,fx,fy) end
   end
   local budget=busy and 520 or 760
+  -- At speed, repeated fade changes at the horizon can fill the queue
+  -- faster than the car needs new terrain. Limit background uploads,
+  -- leaving track cutouts and the car's own surface independent.
+  local uploads=cruising and 2 or busy and 3 or 6
   cx,cy=tx,ty
   for t in pairs(disturbed) do
     if not t.due then
@@ -245,7 +259,7 @@ function M.update(px,py,pz,tx,ty,frame,busy)
   -- a higher resolution job was queued. The near mesh has its own budget.
   local count=0
   local last=#queue
-  while head<=last and count<(busy and 5 or 6) and budget>0 do
+  while head<=last and count<uploads and budget>0 do
     local t=queue[head]
     if t.due then
       -- A track may be in flight on every other frame.

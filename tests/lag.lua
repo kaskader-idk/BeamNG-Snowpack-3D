@@ -106,7 +106,7 @@ local function ahead(dir)
   return dir*(tiles[i]-p.x)
 end
 
-local function drive(fps,dir)
+local function drive(fps,dir,both)
   local dt=1/fps
   p.x,velocity.x=0,0
   layer.onExtensionLoaded()
@@ -118,14 +118,21 @@ local function drive(fps,dir)
     if i<=frames then
       p.x=i*velocity.x*dt
       local wheel=p.x-dir*1.6
-      layer.receive(7,{1,wheel,-.8,0,.235,3900,0,2,wheel,.8,0,.235,3900,0})
+      local packet={1,wheel,-.8,0,.235,3900,0,2,wheel,.8,0,.235,3900,0}
+      if both then
+        wheel=p.x+dir*1.6
+        for _,value in ipairs({3,wheel,-.8,0,.235,3900,0,4,wheel,.8,0,.235,3900,0}) do
+          packet[#packet+1]=value
+        end
+      end
+      layer.receive(7,packet)
       contacts[i]=wheel
     else
       velocity.x=0
     end
     local s=tick(dt)
     assert(s.coreReady==9,'missing core tile at frame '..frame)
-    assert(s.presses==min(i,frames)*2,'wheel contact lost at frame '..frame)
+    assert(s.presses==min(i,frames)*(both and 4 or 2),'wheel contact lost at frame '..frame)
     for _,y in ipairs({-.8,.8}) do
       if contacts[i] then assert(marked(contacts[i],y,0),'no new wheel cut at frame '..frame) end
       if i>2 then assert(marked(contacts[i-2],y,2),'missing uploaded cut at frame '..frame) end
@@ -142,5 +149,6 @@ local function drive(fps,dir)
 end
 
 local forward=drive(15,1)
+drive(60,1,true)
 local reverse=drive(60,-1)
 return string.format('PASS 120 km/h, min visible ahead %.1f m at 15 FPS, %.1f m reversed at 60 FPS, same-frame wheel uploads',forward,reverse)

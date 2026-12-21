@@ -89,6 +89,9 @@ end
 local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor,collect)
   local n=#parts
   if n==0 then return 0 end
+  local moving=false
+  for i=1,n do if parts[i].push then moving=true break end end
+  if not moving then return 0 end
   local sx,sy = -fy,fx
   local front,back
   for _,p in ipairs(parts) do
@@ -180,7 +183,7 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor,collect)
     end
   end
   actor.removed=actor.removed+total
-  if total < .00001 or len < .025*n then
+  if total < .00001 or len < .003*n then
     actor.captured=actor.captured+field.settle(total,0,collect)
     return pushes
   end
@@ -272,6 +275,9 @@ function M.receive(packet, depth, dirty, simClock, vehicleId, intercept)
   local vx,vy = packet.vx,packet.vy
   if not finite(vx) or not finite(vy) then vx,vy=0,0 end
   local speed = sqrt(vx*vx+vy*vy)
+  -- At 60 Hz a car crawling at 1 km/h advances only 4.6 mm.
+  -- Ignore suspension jitter when parked, but sweep actual slow travel.
+  local stride2=speed>.10 and .004^2 or .035^2
   local fx,fy = packet.fx,packet.fy
   if not finite(fx) or not finite(fy) then fx,fy=vx,vy end
   local mag = sqrt(fx*fx+fy*fy)
@@ -303,13 +309,13 @@ function M.receive(packet, depth, dirty, simClock, vehicleId, intercept)
           end
         end
         local b, push
-        if old and dist2 < 0.035^2 and abs(cut-old.cut)<0.035 and simClock-old.time<0.24 then
+        if old and dist2 < stride2 and abs(cut-old.cut)<0.035 and simClock-old.time<0.24 then
           b = old
         else
           local touches = cut + change > 0.002
           -- Even if the endpoint falls in an existing rut, a moving part
           -- can cross a strip of untouched snow between two observations.
-          push = touches or (not old and cut>0) or (old and dist2 >= 0.035^2 and max(cut,old.cut)>0)
+          push = touches or (not old and cut>0) or (old and dist2 >= stride2 and max(cut,old.cut)>0)
           b = {x=x,y=y,cx=x,cy=y,h=h,cut=cut,thick=thick,time=simClock}
         end
         current[id] = b

@@ -7,7 +7,7 @@ nodes[11]=vec3(-.8,0,-.74)
 v={data={nodes={[10]={cid=10,pos=nodes[10]},[11]={cid=11,pos=nodes[11]}}}}
 local front=]])
 code=code:gsub("assert%(util.safeCall~=", [[
-assert(status.bodyPresses == 25, tostring(status.bodyPresses))
+assert(status.bodyPresses == 99, tostring(status.bodyPresses))
 local low=f.displacement(.8,5.6,0)
 local high=f.displacement(-.8,5.6,0)
 local bank=f.displacement(1.12,5.6,0)

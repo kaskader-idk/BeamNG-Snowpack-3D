@@ -61,6 +61,36 @@ end
 local m,v=pass(15)
 local m2,v2=pass(60)
 near(m,m2) near(v,v2)
+-- The first transfer must happen at 1/60 s, including when a renderer
+-- delivers two 1/120 s frames. No block may run twice in one tick.
+local probes=0
+local function counted() probes=probes+1 return flat() end
+reset(counted)
+g.land(2*step,2*step,1,.001,dirty)
+probes=0
+g.update(1/120,dirty)
+assert(probes==0)
+g.update(1/120,dirty)
+local _,first=g.stats()
+assert(first>0 and probes<=35,'missing 60 Hz flow or repeated pass')
+g.update(1/60,dirty)
+local _,second=g.stats()
+assert(second>first,'missing second tick')
+-- Fully covered blocks sleep without sampling the terrain. Leaving
+-- the block releases it even when the wheels no longer stamp it.
+reset(counted)
+g.hold({1,-.8,-1.6,.12,2,.8,1.6,.12,fx=0,fy=1},{[1]=.8,[2]=.8})
+g.land(2*step,2*step,1,.001,dirty)
+probes=0
+g.update(1/60,dirty)
+assert(probes==0 and g.stats()==0,'resampled snow inside hull')
+g.hold({1,-.8,-1.5,.12,2,.8,1.7,.12,fx=0,fy=1},{[1]=.8,[2]=.8})
+g.land(2*step,2*step,1,.0001,dirty)
+assert(g.stats()==0,'requeued an occupied block')
+g.hold()
+g.update(1/60,dirty)
+local _,release=g.stats()
+assert(release>0,'missed release of covered block')
 -- A local drop spills onto lower, thinner snow without filling the void.
 local function ledge(i,j)
   if i>3 or i< -3 or math.abs(j)>3 then return end
@@ -78,11 +108,16 @@ for i=1,90 do g.update(1/30,dirty) end
 near(mass(ledge),landed)
 assert(f.displacement(-step,0,.29)>=-.38)
 -- Truncate a long pause and bound the work set even for remote traffic.
-reset(flat)
+reset(counted)
 for i=1,900 do f.press(i*step,0,0,i*step,0,0,.2,3300,0,dirty) end
 assert(g.stats()<=768)
+probes=0
+g.update(1/60,dirty)
+local peak=probes
+assert(peak>0 and peak<=18*35,'flow exceeded single step budget')
+probes=0
 g.update(9,dirty)
-assert(g.stats()<=768)
+assert(g.stats()<=768 and probes<=8*18*35)
 g.reset()
 near(g.stats(),0)
-return string.format('PASS 15/60 FPS, diagonal cut, packed base, variable depth ledge, airborne return, all seams. Flow %.5f m3',m)
+return string.format('PASS 60 Hz, 15/60 FPS, diagonal cut, packed base, ledge, return, hull, seams. Flow %.5f m3, %d samples per busy tick',m,peak)

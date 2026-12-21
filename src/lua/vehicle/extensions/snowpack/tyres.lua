@@ -69,10 +69,11 @@ local function direction(a,b,f)
   if x*f.x+y*f.y<0 then len=-len end
   return x/len,y/len
 end
-function M.describe(i,w)
+function M.describe(i,w,hubA,hubB,forward)
   local t=tyres[i]
   if not eligible(t,w) then return end
-  local fx,fy=direction(obj:getNodePosition(w.node1),obj:getNodePosition(w.node2),obj:getDirectionVector())
+  local fx,fy=direction(hubA or obj:getNodePosition(w.node1),hubB or obj:getNodePosition(w.node2),
+    forward or obj:getDirectionVector())
   if not fx then return end
   local a,b=obj:getNodeVelocityVector(w.node1),obj:getNodeVelocityVector(w.node2)
   local slip=w.wheelSpeed-.5*(fx*(a.x+b.x)+fy*(a.y+b.y))

@@ -4,14 +4,16 @@
 local field=require('snowpack/field')
 local M={}
 local floor,min,max,abs=math.floor,math.min,math.max,math.abs
-local block,limit,period=5,768,1/30
-local depthAt,queued,qx,qy,head,count,time,shifted
+-- Half as many blocks per step as the former 30 Hz solver. Even with
+-- a full queue this caps work at 1,080 blocks per simulated second.
+local block,limit,period,budget=5,768,1/60,18
+local depthAt,queued,qx,qy,qt,head,count,time,shifted,tick
 local hull,held,holdAge
 local function enqueue(x,y)
   local k=field.key(x,y)
   if queued[k] or count==limit then return end
   local index=(head+count)%limit
-  queued[k],qx[index],qy[index]=true,x,y
+  queued[k],qx[index],qy[index],qt[index]=true,x,y,tick
   count=count+1
 end
 local function wake(x,y)
@@ -21,12 +23,23 @@ local function wake(x,y)
   if y==j*block then enqueue(i,j-1) end
 end
 function M.reset(sample)
-  depthAt,queued,qx,qy=sample,{},{},{}
-  head,count,time,shifted=0,0,0,0
+  depthAt,queued,qx,qy,qt=sample,{},{},{},{}
+  head,count,time,shifted,tick=0,0,0,0,0
   hull,held,holdAge=nil,{},0
   field.onChange(sample and wake)
 end
 function M.stats() return count or 0,shifted or 0 end
+
+-- A block projected onto both sill axes is entirely covered, entirely
+-- outside, or requires checking individual cells. A fully covered block
+-- stays asleep until a corner emerges, even if the car moves every tick.
+local function coverage(x,y)
+  if not hull then return end
+  local u,v=x*hull.fx+y*hull.fy-hull.x,y*hull.fx-x*hull.fy-hull.y
+  local a,b=abs(u+hull.du),abs(v+hull.dv)
+  if a+hull.extent<=hull.rx and b+hull.extent<=hull.ry then return true end
+  if a<=hull.rx+hull.extent and b<=hull.ry+hull.extent then return false,u,v end
+end
 
 -- A sill holds back the bank until it passes. Sleep on blocked faces
 -- instead of continuously pushing powder through a parked vehicle.
@@ -49,7 +62,9 @@ function M.hold(packet,heights)
         end
       end
       if l<=r and r-l<250 and b-a<60 then
-        nextHull={fx=fx,fy=fy,x=(l+r)*.5,y=(a+b)*.5,rx=(r-l)*.5+.55,ry=(b-a)*.5+.35}
+        local half=block*.5
+        nextHull={fx=fx,fy=fy,x=(l+r)*.5,y=(a+b)*.5,rx=(r-l)*.5+.55,ry=(b-a)*.5+.35,
+          du=half*(fx+fy),dv=half*(fx-fy),extent=half*(abs(fx)+abs(fy))}
       end
     end
   end
@@ -58,8 +73,12 @@ function M.hold(packet,heights)
       and abs(nextHull.x-hull.x)+abs(nextHull.y-hull.y)+abs(nextHull.rx-hull.rx)+abs(nextHull.ry-hull.ry)<.2 then return end
   hull=nextHull
   for k,x in pairs(held) do
-    enqueue(x,k-field.key(x,0))
-    held[k]=nil
+    local y=k-field.key(x,0)
+    if not coverage(x*block,y*block) then
+      if queued[k]==held then queued[k]=nil end
+      enqueue(x,y)
+      held[k]=nil
+    end
   end
 end
 
@@ -102,7 +121,7 @@ end
 -- Work in metres, not fractions. Otherwise a 30 cm bank spilling into a
 -- shallow rut or a partly ploughed road would lose mass at the interface.
 local base,depth,value,top,free,hard,change,inside={},{},{},{},{},{},{},{}
-local blocked
+local blocked,rate,cap,cutoff
 local function flux(a,b)
   if not top[a] or not top[b] or (value[a]==0 and value[b]==0) then return end
   if top[a]<top[b] then a,b=b,a end
@@ -115,21 +134,30 @@ local function flux(a,b)
   if inside[b] then blocked=true return end
   -- Four faces share the mobile layer. Bound the total outflow and
   -- prevent a small column on a steep step from draining in one tick.
-  local h=min(.245*excess,.245*free[a],.073)
-  if h<.0004 then return end
+  local h=min(rate*excess,rate*free[a],cap)
+  if h<cutoff then return end
   change[a],change[b]=change[a]-h,change[b]+h
   shifted=shifted+h*field.step^2
 end
-local function relax(x,y,dirty)
+local function relax(x,y,dirty,elapsed)
   local size=block+1
   blocked=false
-  local u,v
-  if hull then
-    u,v=x*hull.fx+y*hull.fy-hull.x,y*hull.fx-x*hull.fy-hull.y
-    if abs(u)>hull.rx+8 or abs(v)>hull.ry+8 then u=nil end
+  local covered,u,v=coverage(x,y)
+  if covered then
+    local k=field.key(x/block,y/block)
+    -- Distinguish an occupied block from a partially blocked one that
+    -- can still receive and shed material on the exposed side.
+    held[k],queued[k]=x/block,held
+    return
   end
+  -- Split the transport budget between consecutive 60 Hz passes.
+  -- A block which waited an extra tick may spend the full 1/30 s
+  -- allowance, but never more (four faces can share the same source).
+  local scale=elapsed==1 and .5 or 1
+  rate,cap,cutoff=.245*scale,.073*scale,.0004*scale
   for j=0,block do
-    for i=0,block do
+    -- The northeast corner is not incident to an owned face.
+    for i=0,(j==block and block-1 or block) do
       local k=j*size+i
       local z,d=depthAt(x+i,y+j)
       change[k],top[k]=0,nil
@@ -155,7 +183,7 @@ local function relax(x,y,dirty)
   end
   if blocked then held[field.key(x/block,y/block)]=x/block end
   for j=0,block do
-    for i=0,block do
+    for i=0,(j==block and block-1 or block) do
       local k=j*size+i
       if change[k]~=0 then
         field.setColumn(x+i,y+j,base[k],value[k]+change[k]/depth[k],dirty)
@@ -171,14 +199,15 @@ function M.update(dt,dirty)
     if holdAge>.36 then M.hold() end
   end
   if count==0 then time=0 return end
-  time=min(4*period,time+dt)
+  time=min(8*period,time+dt)
   while time>=period do
     time=time-period
-    for _=1,min(count,36) do
-      local x,y=qx[head],qy[head]
+    tick=tick+1
+    for _=1,min(count,budget) do
+      local x,y,elapsed=qx[head],qy[head],tick-qt[head]
       head,count=(head+1)%limit,count-1
       queued[field.key(x,y)]=nil
-      relax(x*block,y*block,dirty)
+      relax(x*block,y*block,dirty,elapsed)
     end
   end
 end

@@ -7,6 +7,30 @@ end
 local function close(a,b) return abs(a-b)<.00001 end
 local function zero() return 0 end
 local function sky() end
+-- Four straight sides share vertex pairs, but a corner needs independent
+-- normals. Also check that a hole and a subsequent refill reuse no stale IDs.
+do
+  local edges=require('snowpack/edges')
+  local pool={part={verts={}},draw={},base={}}
+  for i=1,16 do
+    pool.part.verts[i]={x=(i-1)%4,y=math.floor((i-1)/4),z=.3}
+    pool.base[i]=0
+    if i<=9 then pool.draw[i]=true end
+  end
+  for _,solid in ipairs({true,false,true}) do
+    pool.draw[5]=solid
+    local wall=edges.close(pool,3)
+    assert(#wall.verts==(solid and 32 or 48) and #wall.faces==(solid and 72 or 96))
+    for i=1,#wall.faces,3 do
+      local a,b,c=wall.faces[i].v+1,wall.faces[i+1].v+1,wall.faces[i+2].v+1
+      local p,q,r=wall.verts[a],wall.verts[b],wall.verts[c]
+      local dx,dy,dz=q.x-p.x,q.y-p.y,q.z-p.z
+      local nx=dy*(r.z-p.z)-dz*(r.y-p.y)
+      local ny=dz*(r.x-p.x)-dx*(r.z-p.z)
+      assert(nx*wall.normals[a].x+ny*wall.normals[a].y<0,'skirt winding')
+    end
+  end
+end
 local ground,roof,rays=zero,sky,0
 function castRayStatic(pt,d,len)
   rays=rays+1

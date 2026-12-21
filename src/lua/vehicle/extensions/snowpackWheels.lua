@@ -1,10 +1,10 @@
 -- Snowpack: live tyre and underside samples, powder drag and soft support.
 local M = {}
-local interval, timeout = 1 / 30, 0.18
-local active, anyGround, untilSample, age = false, false, 0, timeout
+local playerPeriod, timeout = 1 / 60, 0.18
+local active, anyGround, untilSample, age, idleWheels = false, false, 0, timeout, false
 local snow, touching, strength = {}, {}, {}
 local abs, min, max, sqrt = math.abs, math.min, math.max, math.sqrt
-local underside, bodyTimer, bodySent, parked = {}, 0, false, false
+local underside, bodyTimer, bodySent, parked, lastSteering = {}, 0, false, false, nil
 local propNodes
 local remote, mass, footprint, spring, nodeMass, ids = false, 0, 0, nil, {}, {}
 local supports, supportAge = {}, 1
@@ -22,17 +22,32 @@ local function anchor(origin)
   return ""
 end
 
-local function send(data,origin)
-  obj:queueGameEngineLua(string.format(
+-- Both samples describe the same pose. Submit a single GE command when
+-- they coincide, preserving the order (chassis opens a path for tyres).
+local function send(data,origin,body)
+  if not (body or data) then return end
+  local id,at=obj:getID(),anchor(origin)
+  local command=data and string.format(
     "if snowpackLayer and snowpackLayer.receive then snowpackLayer.receive(%d,{%s}%s) end",
-    obj:getID(), data, anchor(origin)))
+    id,data,at) or ""
+  if body then
+    bodySent=body~=""
+    command=string.format(
+      "if snowpackLayer and snowpackLayer.receiveBody then snowpackLayer.receiveBody(%d,{%s}%s) end %s",
+      id,body,at,command)
+  end
+  obj:queueGameEngineLua(command)
 end
 
-local function sendBody(data,origin)
-  obj:queueGameEngineLua(string.format(
-    "if snowpackLayer and snowpackLayer.receiveBody then snowpackLayer.receiveBody(%d,{%s}%s) end",
-    obj:getID(), data, anchor(origin)))
-  bodySent = data ~= ""
+-- One live pose per graphics tick. Keep the fractional period at high
+-- FPS and skip duplicate samples of the same pose after a long frame.
+local function schedule(remaining,dt,period,wake)
+  if wake or remaining==0 then return period,true end
+  remaining=remaining-dt
+  if remaining>1e-8 then return remaining,false end
+  -- Carry at most one missed interval across a slow frame. Modulo
+  -- would discard the next live pose when frame times straddle 60 Hz.
+  return max(1e-9,remaining+period),true
 end
 
 local function bladeName(s)
@@ -249,48 +264,69 @@ local function sampleProp()
   for id in pairs(supports) do if not ids[id] then supports[id]=nil end end
 end
 
-local function sampleBody(dt)
-  if not propNodes and #underside == 0 then return end
-  local vel = obj:getVelocity()
-  local stationary = vel:squaredLength() < 0.01
-  if stationary and propNodes and obj.getNodeVelocityVector then
+local function still(vel)
+  if vel:squaredLength() >= .03^2 then return false end
+  if propNodes and obj.getNodeVelocityVector then
     -- A prop turning around its centre has little translational velocity.
     for i=1,min(2,#propNodes) do
       local u=obj:getNodeVelocityVector(propNodes[i].id)
-      if u and u:squaredLength()>.01 then stationary=false break end
+      if u and u:squaredLength()>.01 then return false end
+    end
+  elseif not propNodes and underside[1] and underside[1]<0 and obj.getNodeVelocityVector then
+    -- A plough can be raised or lowered while the truck is stopped.
+    local u=obj:getNodeVelocityVector(-1-underside[1])
+    if u and u:squaredLength()>.01 then return false end
+  end
+  if not remote and electrics and electrics.values then
+    local steering=electrics.values.steering or electrics.values.steering_input
+    if finite(steering) then
+      local turning=lastSteering and abs(steering-lastSteering)>.0001
+      lastSteering=steering
+      if turning then return false end
     end
   end
-  -- Leave the slow parked cadence immediately when the vehicle moves.
-  if parked and not stationary then bodyTimer = 0 end
-  parked = stationary
-  if bodyTimer > 0 then bodyTimer = bodyTimer - dt end
-  if bodyTimer > 1e-8 then return end
-  if propNodes then sampleProp() end
-  local rate = spring and spring>0 and 1/20 or stationary and .20
-    or not propNodes and underside[1]<0 and 1/30 or remote and 1/10 or 1/15
-  bodyTimer = math.max(0,bodyTimer + rate)
-  local origin, parts = obj:getPosition(), {}
+  return true
+end
+
+local parts={}
+local function sampleBody(dt,vel,stationary,wake)
+  if not propNodes and #underside == 0 then return end
+  local rate=spring and spring>0 and 1/20 or stationary and .20
+    or remote and 1/10 or playerPeriod
+  local due
+  bodyTimer,due=schedule(bodyTimer,dt,rate,wake)
+  if not due then return end
+  if propNodes then
+    sampleProp()
+    -- The first pose establishes a prop's spring and support area.
+    if spring and spring>0 then bodyTimer=min(bodyTimer,1/20) end
+  end
+  local origin,n=obj:getPosition(),0
   for _, point in ipairs(underside) do
     local cid = propNodes and point.id or point
     local p = propNodes and point or obj:getNodePosition(cid<0 and -1-cid or cid)
     if p and (propNodes or p:squaredLength() < 1600) then
       local x,y,z=p.x+origin.x,p.y+origin.y,p.z+origin.z
       if finite(x) and finite(y) and finite(z) then
-        parts[#parts+1] = string.format("%d,%.4f,%.4f,%.4f",cid,x,y,z)
+        n=n+1
+        parts[n] = string.format("%d,%.4f,%.4f,%.4f",cid,x,y,z)
       end
     end
   end
-  if #parts>0 then
-    if spring then parts[#parts+1]=string.format("spring=%.4f",spring) end
-    local dir = obj.getDirectionVector and obj:getDirectionVector()
+  local dir
+  if n>0 then
+    if spring then n=n+1 parts[n]=string.format("spring=%.4f",spring) end
+    dir = obj.getDirectionVector and obj:getDirectionVector()
     if dir and finite(dir.x) and finite(dir.y) then
-      parts[#parts+1] = string.format("fx=%.5f,fy=%.5f",dir.x,dir.y)
+      n=n+1
+      parts[n] = string.format("fx=%.5f,fy=%.5f",dir.x,dir.y)
     end
     if finite(vel.x) and finite(vel.y) then
-      parts[#parts+1] = string.format("vx=%.3f,vy=%.3f",vel.x,vel.y)
+      n=n+1
+      parts[n] = string.format("vx=%.3f,vy=%.3f",vel.x,vel.y)
     end
   end
-  sendBody(table.concat(parts,","),origin)
+  return table.concat(parts,",",1,n),origin,dir
 end
 
 -- Some bridge and cobbled road meshes keep their dry ground model. Only
@@ -348,12 +384,11 @@ end
 
 local function reset()
   if tyres then tyres.reset() end
-  if next(touching) then send("") end
-  if bodySent then sendBody("") end
+  send(next(touching) and "",nil,bodySent and "")
   for index in pairs(fallback) do releaseGrip(index,wheels and wheels.wheels and wheels.wheels[index]) end
   covered,supports,supportAge = {},{},1
-  bodyTimer, parked = 0, false
-  touching, strength, untilSample, age = {}, {}, 0, timeout
+  bodyTimer, parked, lastSteering = 0, false, nil
+  touching, strength, untilSample, age, idleWheels = {}, {}, 0, timeout, false
   if useTyres and wheels and wheels.wheels then tyres.start(wheels.wheels,v.data.nodes,nodeMass,mass) end
 end
 
@@ -365,7 +400,6 @@ function M.setActive(enabled,acceptAllGround,nonPlayer)
   useTyres=false
   reset()
   active, anyGround, remote = enabled, acceptAllGround, nonPlayer
-  interval = remote and 1/15 or 1/30
   mass,footprint,spring,nodeMass,ids,propNodes = 0,0,nil,{},{},nil
   underside = active and findUnderside() or {}
   if active and anyGround and not remote and mass>0 and wheels and wheels.wheels and next(wheels.wheels)
@@ -417,7 +451,7 @@ function M.support(heights,section)
   end
 end
 
-local function supportForces(dt)
+local function supportForces(dt,origin,vel)
   local fresh=supportAge<timeout
   supportAge=supportAge+dt
   if not fresh or not next(supports) or #underside==0 then return end
@@ -425,8 +459,7 @@ local function supportForces(dt)
   -- short impulse for chassis nodes and never extrapolate across a stall.
   local floating=spring and spring>0
   local duration=min(dt,floating and .125 or .055)
-  local z=obj:getPosition().z
-  local vel=obj:getVelocity()
+  local z=(origin or obj:getPosition()).z
   local reference=mass/#underside
   local lift=spring and min(20,footprint*1700/mass) or 1.4
   for id,h in pairs(supports) do
@@ -466,8 +499,7 @@ end
 
 -- A tyre alternates between its two tread edges. Project the contacting node
 -- into the centre plane to prevent side-to-side jitter on successive frames.
-local function patch(w,virtual)
-  local a, b = obj:getNodePosition(w.node1), obj:getNodePosition(w.node2)
+local function patch(w,virtual,a,b)
   local mid, axis = (a + b) * 0.5, (b - a):normalized()
   if abs(axis.z) > 0.94 or axis:squaredLength() < 0.9 then return end
   -- The axle midpoint and rim centre can differ on offset wheels.
@@ -525,6 +557,7 @@ local function resist(w, fraction, dt, vehicleVelocity,depth)
   obj:applyForceVectorTime(w.node2, force, duration)
 end
 
+local data,probes={},{}
 function M.updateGFX(dt)
   if not active then return end
   if not remote and not (playerInfo and playerInfo.firstPlayerSeated) then
@@ -532,55 +565,74 @@ function M.updateGFX(dt)
     return
   end
   if not finite(dt) or dt <= 0 then return end
-  sampleBody(dt)
-  supportForces(dt)
-  if not (wheels and wheels.wheels) then return end
-  age, untilSample = age + dt, untilSample - dt
-  local list = wheels.wheels
-  local changed = false
+  local vel=obj:getVelocity()
+  local stationary=still(vel)
+  local body,origin,dir=sampleBody(dt,vel,stationary,parked and not stationary)
+  parked=stationary
+  local list=wheels and wheels.wheels
+  if not list then
+    send(nil,origin,body)
+    supportForces(dt,origin,vel)
+    return
+  end
+  age=age+dt
+  local changed,idle=false,stationary
   for index in pairs(touching) do
     if not sampling(index,list[index]) then
       releaseGrip(index,list[index])
       touching[index], strength[index], changed = nil, nil, true
     end
   end
-  local velocity
-  if age < timeout and next(strength) then
-    local v = obj:getVelocity()
-    if v.x * v.x + v.y * v.y > 0.04 then velocity = v end
-  end
+  local moving=age<timeout and next(strength) and vel.x*vel.x+vel.y*vel.y>.04
   for index, w in pairs(list) do
     if sampling(index,w) then
       if not touching[index] then touching[index], changed = true, true end
       if loaded(w) then grip(index,w,dt) else releaseGrip(index,w) end
-      if velocity and strength[index] then resist(w, strength[index], dt, velocity,covered[index]) end
+      if moving and strength[index] then resist(w, strength[index], dt, vel,covered[index]) end
+      -- Wheelspin can continue even with a stationary chassis.
+      if idle and finite(w.wheelSpeed) and abs(w.wheelSpeed)>.05 then idle=false end
     end
   end
   -- Also send changes immediately, including an empty packet after takeoff.
-  if not changed and (untilSample > 0 or not next(touching)) then return end
-  untilSample = changed and interval or (untilSample % interval)
-  if untilSample < 1e-8 then untilSample = interval end
-  local origin, data, probes = obj:getPosition(), {}, {}
+  -- Keep the settled tyre bed fresh enough for the suspension solver.
+  local period=idle and (useTyres and 1/30 or .10) or remote and 1/15 or playerPeriod
+  local due
+  untilSample,due=schedule(untilSample,dt,period,changed or (idleWheels and not idle))
+  idleWheels=idle
+  if not due or not (changed or next(touching)) then
+    send(nil,origin,body)
+    supportForces(dt,origin,vel)
+    return
+  end
+  origin=origin or obj:getPosition()
+  if useTyres and not dir then dir=obj:getDirectionVector() end
+  local n,np=0,0
   for index in pairs(touching) do
     local w = list[index]
+    -- Both contact position and wheel heading use this exact hub pose.
+    local a,b=obj:getNodePosition(w.node1),obj:getNodePosition(w.node2)
     local load,slip,radius,fx,fy,spin
-    if useTyres then load,slip,radius,fx,fy,spin=tyres.describe(index,w) end
-    local pos = (load or loaded(w)) and patch(w,load and not loaded(w))
+    if useTyres then load,slip,radius,fx,fy,spin=tyres.describe(index,w,a,b,dir) end
+    local raw=loaded(w)
+    local pos = (load or raw) and patch(w,load and not raw,a,b)
     if pos then
       pos = origin + pos
       if finite(pos.x) and finite(pos.y) and finite(pos.z) then
         local width = finite(w.tireWidth) and w.tireWidth > 0 and min(w.tireWidth, 1.5) or 0.2
         if load then
-          probes[#probes+1]=string.format("[%d]={%.4f,%.5f,%.5f,%.3f}",index,radius,fx,fy,spin)
+          np=np+1
+          probes[np]=string.format("[%d]={%.4f,%.5f,%.5f,%.3f}",index,radius,fx,fy,spin)
         end
         slip=slip or (finite(w.lastSlip) and abs(w.lastSlip) or 0)
-        data[#data + 1] = string.format("%d,%.4f,%.4f,%.4f,%.3f,%.1f,%.2f",
+        n=n+1
+        data[n] = string.format("%d,%.4f,%.4f,%.4f,%.3f,%.1f,%.2f",
           index, pos.x, pos.y, pos.z, width, load or w.downForceRaw, slip)
       end
     end
   end
-  if #probes>0 then data[#data+1]="tyres={"..table.concat(probes,",").."}" end
-  send(table.concat(data, ","),origin)
+  if np>0 then n=n+1 data[n]="tyres={"..table.concat(probes,",",1,np).."}" end
+  send(table.concat(data,",",1,n),origin,body)
+  supportForces(dt,origin,vel)
 end
 
 M.onReset = reset

@@ -62,7 +62,7 @@ local function obtain(k, dirty)
       count = count - 1
     end
     local tx=floor(k/16777216+.5)
-    t = {amount = {}, at = {}, z = {}, gx=tx*N, gy=(k-key(tx,0))*N}
+    t = {amount = {}, at = {}, z = {}, k=k, gx=tx*N, gy=(k-key(tx,0))*N}
     tiles[k], count = t, count + 1
   end
   serial = serial + 1
@@ -208,10 +208,12 @@ end
 -- volume is known, so a parked wheel cannot wake or refresh a whole rim
 -- of neighbouring cells when there is no more powder to move.
 local targets, indices, gains, levels, floors = {}, {}, {}, {}, {}
-local function deposit(n,scale)
+local function deposit(n,scale,dirty)
+  local last
   for i=1,n do
     local t,p = targets[i],indices[i]
     if scale>0 then
+      if t~=last then dirty[t.k],last=true,t end
       local change=gains[i]*scale
       write(t,p,floors[i],levels[i]+change,change)
     end
@@ -272,7 +274,7 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
     sideRise=width*((inv>0 and .4 or .18)+.12*spin)/(1.6*(shoulder-.4)*STEP)
   end
   local crown = transport and min(1.35,(blade and .38 or .31)/max(.01,nominal or thickB))
-  local lift = not cutA and width*imprint/(2*shoulder*STEP*1.4)
+  local lift = not cutA and not sink and width*imprint/(2*shoulder*STEP*1.4)
   local reach = r + shoulder
   -- The chassis wave is handled by body.moveGroup. Match the tyre
   -- kernel to its actual sampling radius so the outer edge falls to zero.
@@ -355,19 +357,21 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
               -- shoulders in place. Never add a ring at the trailing end.
               local a = (d - 0.4) / (shoulder - 0.4)
               local profile = 4*a*(1-a)
-              local height = inv==0 and (.08+spin*.16) or (.34+spin*.15)
-              if inv>0 and along>len2 then height = height + .27*(along-len2)*sqrt(inv/dist2) end
               -- Broaden the crest against the tread edge. Estimate its
               -- ceiling in metres from the cut per metre of travel and
               -- both shoulders. The exact budget is applied after sampling.
               local thick=thickA+(thickB-thickA)*s
-              local cap=min(.34,max(.12,lift*thick))
-              if inv>0 and width<.45 then cap=min(cap,.12+.03*spin) end
-              local peak=min(height*imprint,cap/max(.001,thick))
+              local peak
               if sink then
                 local rise=sideRise*(sinkA+(sink-sinkA)*s)
                 if inv>0 and along>len2 then rise=rise*(1+.55*(along-len2)*sqrt(inv/dist2)) end
                 peak=min(rise,.95,(width<.45 and .12+.03*spin or .34)/max(.001,thick))
+              else
+                local height = inv==0 and (.08+spin*.16) or (.34+spin*.15)
+                if inv>0 and along>len2 then height = height + .27*(along-len2)*sqrt(inv/dist2) end
+                local cap=min(.34,max(.12,lift*thick))
+                if inv>0 and width<.45 then cap=min(cap,.12+.03*spin) end
+                peak=min(height*imprint,cap/max(.001,thick))
               end
               nextHeight=max(old,peak*profile*(2-profile))
             end
@@ -395,13 +399,7 @@ local function sweep(ax, ay, az, bx, by, bz, width, load, slip, dirty, cutA, cut
     -- At a crossing or the end of a short step the proposed shoulders
     -- can exceed the available material. Scale tile copies identically.
     local scale=placed>0 and min(1,removed*(sink and .8-.53*churn or 1)/placed) or 0
-    if scale>0 then
-      for i=1,proposals do
-        local t=targets[i]
-        dirty[key(t.gx/N,t.gy/N)]=true
-      end
-    end
-    deposit(proposals,scale)
+    deposit(proposals,scale,dirty)
     placed=placed*scale
   end
   return removed * STEP * STEP, placed * STEP * STEP
@@ -442,7 +440,7 @@ end
 function M.bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
   local dx, dy, dz = bx-ax, by-ay, bz-az
   local len = sqrt(dx*dx+dy*dy)
-  if len < .01 or len > 16 or abs(dz)>1.8 or volume < .00001 then return 0 end
+  if len < .003 or len > 16 or abs(dz)>1.8 or volume < .00001 then return 0 end
   thickA, thickB = thickA or 1, thickB or thickA or 1
   local placed, n = 0, 0
   local gain = min(cap,volume / (len * radius * (16/15)))
@@ -504,7 +502,6 @@ function M.bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
                   if i < ox+N and j < oy+N then placed = placed + add end
                   n=n+1
                   targets[n],indices[n],gains[n],levels[n],floors[n]=t,p,add/thick,old,z
-                  dirty[k] = true
                 end
               end
             end
@@ -516,7 +513,7 @@ function M.bank(ax,ay,az,bx,by,bz,radius,volume,cap,dirty,thickA,thickB,taper)
   -- Normalize after sampling so even sub-cell sweeps use the exact same
   -- budget on both sides of a tile boundary, including four-way corners.
   local scale = placed>0 and min(1,volume/(placed*STEP*STEP)) or 0
-  deposit(n,scale)
+  deposit(n,scale,dirty)
   return placed*STEP*STEP*scale
 end
 return M

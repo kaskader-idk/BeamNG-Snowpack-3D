@@ -44,7 +44,7 @@ v=nil
 calls={calls[1]}
 m.resistance({[0]=0.5,[4]=0})
 tick(1)
-assert(#forces==2 and #calls==1)
+assert(#forces==2 and #calls==2)
 assert(forces[1].id==0 and forces[2].id==1 and forces[1].dt==1/60)
 assert(forces[1].f:distance(vec3(-24,32,0))<1e-6)
 assert(forces[2].f:distance(forces[1].f)<1e-6)
@@ -95,6 +95,7 @@ for _,fps in ipairs({30,43,50,59,60,90,120,144,240}) do
   m.onReset()
   calls={}
   tick(fps*5,1/fps)
+  assert(#calls==5*math.min(fps,60),fps.." FPS, wheel samples "..#calls)
   hz[#hz+1]=fps.."fps="..(#calls/5)
 end
 m.resistance({[0]=0.5})
@@ -103,4 +104,63 @@ assert(not next(calls[#calls]),"deactivate")
 before=#calls
 tick(2)
 assert(#forces==0 and #calls==before)
+
+-- A small player vehicle with a blade. Body and tyres ride in one
+-- command at speed. Updates at 144 FPS retain their fractional phase.
+local commands,bodies=0,0
+obj.queueGameEngineLua=function(self,code)
+  commands=commands+1
+  assert(loadstring(code))()
+end
+nodes[10]=vec3(0,-2,.15)
+v={data={nodes={[10]={cid=10,pos=nodes[10],partOrigin="snowplow"}}}}
+snowpackLayer.receiveBody=function(id,packet)
+  if #packet>0 then
+    assert(id==123 and #packet==4 and packet[1]==-11)
+    bodies=bodies+1
+  end
+end
+electrics={values={steering=0}}
+local function restart(remote)
+  m.setActive(false)
+  commands,bodies,calls=0,0,{}
+  m.setActive(true,true,remote)
+end
+vel=vec3(0,.15,0)
+for _,fps in ipairs({15,60,144}) do
+  restart(false)
+  tick(fps*2,1/fps)
+  assert(#calls==2*math.min(60,fps) and bodies==#calls and commands==#calls)
+end
+restart(false)
+for i=1,300 do
+  tick(1,1/120)
+  tick(1,1/180)
+end
+assert(#calls==250 and bodies==250 and commands==250,'fractional steps')
+tick(1,.4)
+assert(#calls==251 and bodies==251 and commands==251,'duplicate pose after stall')
+restart(false)
+for i=1,75 do
+  tick(2,1/40)
+  tick(2,1/120)
+end
+assert(#calls>=298 and bodies==#calls and commands==#calls,'jitter near 60 Hz')
+restart(true)
+tick(120,1/120)
+assert(#calls==15 and bodies==10,'AI budget')
+vel=vec3()
+restart(false)
+tick(120,1/120)
+assert(#calls==10 and bodies==5 and commands==10,'idle budget')
+tick(1,1/120)
+electrics.values.steering=.25
+tick(1,1/120)
+assert(#calls==12 and bodies==7,'steering wake')
+restart(false)
+tick(1,1/120)
+w.wheelSpeed=8
+tick(119,1/120)
+assert(#calls==61 and bodies==5,'spinning at rest')
+m.setActive(false)
 return "PASS | "..table.concat(hz,", ")

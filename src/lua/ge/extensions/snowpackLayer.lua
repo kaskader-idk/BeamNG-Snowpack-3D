@@ -197,7 +197,8 @@ local function contacts(id, packet, origin)
           metres[#metres+1]=string.format('[%d]=%.4f',wheel,cover)
           local strength = min(1,cover/0.15) * drag * (0.08 + 0.92*fresh)
           if strength>0 then
-            forces[#forces+1] = string.format('[%d]=%.4f',wheel,strength)
+            -- The physics hook already provides drag for supported tyres.
+            if not contact then forces[#forces+1] = string.format('[%d]=%.4f',wheel,strength) end
             peak = max(peak,strength)
           end
           -- A briefly unloaded tyre leaves a shallower mark. Keep its load
@@ -205,7 +206,10 @@ local function contacts(id, packet, origin)
           -- other vehicles with the same wheel number cannot affect it.
           local reference=old and max(load,old.load*(1-elapsed)) or load
           local excess=contact and finite(probe[4]) and abs(probe[4]) or slip
-          if not old or distance > 0.025^2 or (excess>.7 and simClock-old.time>=.05)
+          local stride=contact and speed>.10 and .004 or .025
+          -- The sender already limits wheelspin to the contact cadence.
+          -- A second time gate would drop short intervals at uneven FPS.
+          if not old or distance > stride^2 or (excess>.7 and simClock>old.time)
               or simClock-old.time > min(1,lifetime*0.02) then
             local a = old or {x=x, y=y, z=h}
             local function collect(volume)
@@ -327,7 +331,7 @@ function M.status()
   local _,_,_,front=body.balance(vid)
   return {frontVolume=front or 0,ploughArea=ploughArea,flowBlocks=blocks,flowVolume=flow,attached=attached,airborne=airborne,active=active, traffic=traffic.count(), trafficReports=trafficReports, coreReady=core, triangles=tris, meshes=count, builds=builds, reports=reports, presses=presses,
     canopy=require('snowpack/trees').status(),panels=clumps.status and clumps.status(),
-    range=viewRange, clumps=clumps.count(), bodyPresses=body.count(), distant=farCount or 0, queued=queued or 0, trails=trailCount or 0,
+    range=viewRange, clumps=clumps.count(), bodyPresses=body.count(), bodyReports=bodyReports, distant=farCount or 0, queued=queued or 0, trails=trailCount or 0,
     tyreVolume={cut=tyreCut,banks=tyreBanks,packed=tyreCut-tyreBanks-tyreCarry,carried=tyreCarry,thrown=tyreThrown},
     lastDrag=lastDrag, tiles=field.count(), depthCm=active and depth*100 or 0, failed=failed}
 end

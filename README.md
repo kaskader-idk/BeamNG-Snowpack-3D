@@ -25,6 +25,12 @@ Die Erweiterung speichert die eigenen Optionen in `settings/snowpack3D.json` im 
 
 ## Was simuliert wird
 
+### Aktualisierung bei der Fahrt (#18)
+
+Während der Fahrt erfasst die Mod Räder, Unterboden und Pflug des Spielerfahrzeugs mit einem Zielwert von 60 Hz. Bei weniger als 60 Bildern pro Simulationssekunde liefert BeamNG seltener neue Fahrzeugpositionen. Die Mod bearbeitet dann den ganzen Weg zwischen zwei Messungen. Der lose Schnee rutscht in festen Schritten von 1/60 s nach. Pro Bild holt die Simulation höchstens acht Schritte nach.
+
+Frische Spuren haben Vorrang. Beim Fahren nutzt die Grafik für verformte Flächen meist ein 16-cm-Raster. Die Physik behält ihre 8-cm-Auflösung. Im Stand kehrt die Grafik am Fahrzeug zu 8 cm zurück. Die Mod bündelt Änderungen an nachrutschenden Wällen und verschiebt bei schneller Fahrt die Verfeinerung ebener Hintergrundflächen. Die Zähler `reports` und `bodyReports` in `snowpackLayer.status()` zeigen die eingegangenen Rad- und Karosseriemeldungen.
+
 ### Schneestau und Durchdrehen (#22)
 
 Der Schnee staut sich beim Vorwärtsfahren vor der Stoßstange, beim Rückwärtsfahren am Heck. Die Mod reserviert dafür Kontaktpunkte an beiden Fahrzeugenden. Sie schätzt den zusätzlichen Fahrwiderstand aus dem pro Meter verschobenen Schnee und der Geschwindigkeit. Bei gleichem Fahrzeug kostet eine tiefe, frische Schicht dadurch mehr Kraft als eine geräumte Spur. Der Anteil für das Schieben ist auf 2,35 m/s² begrenzt. `snowpackLayer.setDrag(0)` schaltet auch diesen Anteil aus.
@@ -47,7 +53,7 @@ Die Tragfähigkeit ist eine Näherung für lockeren Schnee. Die Grundmod bestimm
 
 ### Schneebewegung und Ablagerungen (#20)
 
-Im Nahbereich rechnet die Erweiterung mit 8 cm breiten Schneesäulen. Über einer verdichteten Basis liegt eine bewegliche Schicht. Wo ein Reifen, ein Pflug oder ein Objekt Schnee verdrängt, kann lockeres Material von steilen Kanten in die Spur zurückrutschen. Benachbarte Säulen tauschen dabei dasselbe Volumen aus, auch bei unterschiedlicher Ausgangshöhe. Der Rechner verarbeitet bis zu 36 Bereiche mit jeweils 5 × 5 Säulen pro Simulationsschritt bei 30 Hz. Bei hoher Last setzen sich einzelne Wälle deshalb später.
+Im Nahbereich rechnet die Erweiterung mit 8 cm breiten Schneesäulen. Über einer verdichteten Basis liegt eine bewegliche Schicht. Wo ein Reifen, ein Pflug oder ein Objekt Schnee verdrängt, kann lockeres Material von steilen Kanten in die Spur zurückrutschen. Benachbarte Säulen tauschen dabei dasselbe Volumen aus, auch bei unterschiedlicher Ausgangshöhe. Die Simulation verarbeitet bei 60 Hz pro Schritt bis zu 18 Bereiche mit je 5 × 5 Säulen. Bei hoher Last setzen sich einzelne Wälle deshalb später.
 
 Ein Teil der verdrängten Menge bleibt am Spielerfahrzeug hängen. Bei Schneefall können sich auch im Stand Ablagerungen bilden. Statische Hindernisse schirmen die geprüften Karosserieflächen ab. Abgelöster Schnee folgt einer geschätzten Flugbahn und kann in der geladenen Schneedecke landen. Geschmolzener Schnee oder Schnee außerhalb des aktiven Felds geht verloren. Die Simulation bildet keine frei schwebenden Überhänge oder einzelnen Schneekörner ab.
 

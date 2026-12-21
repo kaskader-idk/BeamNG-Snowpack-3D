@@ -1,5 +1,5 @@
 -- Moving window of world-space, non-colliding ProceduralMeshes. Untouched
--- tiles use 8x8 quads. Tyres promote a tile to 40x40 with identical edges.
+-- tiles use 8x8 quads. Tracks use 20x20 or 40x40 with stitched edges.
 local drift = require('snowpack/powder')
 local field = require('snowpack/field')
 local granular = require('snowpack/granular')
@@ -23,6 +23,7 @@ local frame, slow = 0, 0
 local uploadDelay = 2
 local triangles=0
 local priorX,priorY,still
+local settling,renderClock={},0
 local depth, builds, live, material, hiddenFrames = 0, 0, 0, MAT, 0
 local carX,carY
 local leadX,leadY=0,0
@@ -60,6 +61,7 @@ function M.reset(release)
   surface.resetCanopy()
   triangles=0
   priorX,priorY,still=nil,nil,0
+  settling,renderClock={},0
   carX,carY=nil,nil
   leadX,leadY=0,0
   farLive=0
@@ -114,7 +116,9 @@ end
 -- re-sample that entire tile. Never carve through a sheltered / dry area.
 function M.confirm(x,y,h)
   local t=tiles[key(floor(x/size),floor(y/size))]
-  if not t or frame<(t.confirmed or 0) then return end
+  if not t then return end
+  if t.near then t.wheelFrame=frame+1 end
+  if frame<(t.confirmed or 0) then return end
   local i=floor((x-t.x)*coarse/size+.5)
   local j=floor((y-t.y)*coarse/size+.5)
   local k=j*(coarse+1)+i+1
@@ -500,7 +504,8 @@ local function keepTrack(t)
     releaseTrack(oldest)
   end
   tracks[t.k],t.age=t,frame
-  t.revisit=t.dirty and field.now() or field.now()+.055
+  t.revisit=(t.dirty or t.settling) and field.now() or field.now()+.055
+  t.settling=nil
   trackCount=trackCount+1
 end
 
@@ -613,17 +618,20 @@ local function refresh(t,px,py,pz)
     fade(t)
   end
   local history=field.lookup(t.k)
-  local low=slow>0 and ((t.stamped and still<5) or not t.near)
+  -- Keep full resolution in the displacement field. Use the stitched
+  -- 16 cm mesh during travel, then restore the 8 cm view at rest.
+  local low=still<5 or not t.near
   local data=geometry(t,history,low)
   if data or not t.retry then
     stage(t,data)
     local cut=data and (history or t.dirt or t.contour) and true or false
     if cut~=t.cut and (cut or t.cut) then distant.track(t.tx,t.ty,cut) end
     t.cut=cut
-    t.refine=low and t.near and history and frame+6 or nil
+    t.refine=low and history~=nil
   end
   t.revisit=history and field.now()+0.035 or nil
-  t.wait,t.dirty,t.stamped=0,false,false
+  t.wait,t.dirty,t.stamped,t.settling=0,false,false,nil
+  t.lastDraw=renderClock
 end
 
 function M.update(px,py,pz,dirty,dt,sim)
@@ -638,13 +646,21 @@ function M.update(px,py,pz,dirty,dt,sim)
   local dx,dy=px-(priorX or px),py-(priorY or py)
   local movement=dx*dx+dy*dy
   local fast=movement>.45^2
-  still=movement<.006^2 and min(5,still+1) or 0
+  still=movement<max(.00025,.06*(sim or 0))^2 and min(5,still+1) or 0
   priorX,priorY=px,py
   slow=((dt or 0)>.024 or fast) and 14 or max(0,slow-1)
   publish()
   lead(dx,dy,dt)
   move(px,py,pz)
-  granular.update(sim or 0,dirty)
+  renderClock=renderClock+(sim or 0)
+  -- Relaxation can touch many old tiles every tick. A wheel or bumper
+  -- crossing one of these tiles must always take priority over that work.
+  granular.update(sim or 0,settling)
+  for k in pairs(settling) do
+    local t=tiles[k]
+    if t then t.settling=true else enqueueRemote(k) end
+    settling[k]=nil
+  end
   for k in pairs(dirty) do
     local t=tiles[k]
     if t then t.dirty,t.stamped=true,true
@@ -652,24 +668,35 @@ function M.update(px,py,pz,dirty,dt,sim)
     dirty[k]=nil
   end
   local now=field.now()
-  local best,budget=0,slow>0 and 5 or 3
+  local best,budget=0,3
+  local longStep=movement>1.2^2
+  local contactBudget=longStep and 6 or 4
   for _,t in pairs(tiles) do
     if (t.revisit and now>=t.revisit) or (t.retry and frame>=t.retry)
-        or (t.refine and frame>=t.refine) then t.dirty=true end
+        or (t.refine and still>=5 and t.near)
+        or (t.settling and (not t.lastDraw or renderClock-t.lastDraw>=(t.near and .060 or .12))) then
+      t.dirty=true
+    end
     if t.dirty then
       t.wait=(t.wait or 0)+1
       local d2=(t.x+size*.5-px)^2+(t.y+size*.5-py)^2
-      t.priority=d2-(t.stamped and 90 or 0)-t.wait*6
+      local fresh=t.stamped and (t.wheelFrame==frame and 194 or 160) or 0
+      -- When both axles straddle a seam, put the leading tyres first.
+      -- A waiting tile can use the fourth slot on the following frame.
+      t.leading=t.wheelFrame==frame and (t.x+size*.5-px)*dx+(t.y+size*.5-py)*dy>=0
+      if fast and t.leading then fresh=fresh+32 end
+      t.priority=d2-fresh-t.wait*6
     end
   end
   -- A fresh stamp can use the rotating buffer while the previous revision
-  -- is uploading. Count these builds against the normal budget and allow
-  -- at most one extra for a contact at the car. A newly sampled tile already
+  -- is uploading. Reserve extra slots only for fresh contacts at the
+  -- car, especially across a long frame. A newly sampled tile already
   -- includes this frame's history, so never submit it twice in one frame.
-  for i=1,budget+1 do
+  for i=1,contactBudget do
     local nextTile
     for _,t in pairs(tiles) do
-      if t.dirty and (i<=budget or (t.stamped and t.near)) and
+      if t.dirty and (i<=budget or (t.stamped and t.near and
+          (not fast or longStep or t.leading or t.wait>1))) and
           (not t.due or (t.stamped and not t.blank and not t.follow and t.due<frame+uploadDelay)) and
           (not nextTile or t.priority<nextTile.priority) then nextTile=t end
     end
@@ -693,7 +720,7 @@ function M.update(px,py,pz,dirty,dt,sim)
       end
     end
   end
-  distant.update(px,py,pz,carX,carY,frame,best>=3 or slow>0)
+  distant.update(px,py,pz,carX,carY,frame,best>=3 or slow>0,leadX^2+leadY^2)
 end
 
 function M.stats()

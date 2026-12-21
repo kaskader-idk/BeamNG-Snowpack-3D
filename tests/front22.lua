@@ -45,6 +45,16 @@ local function run(fps,sign)
   assert(jump==0)
 end
 for _,fps in ipairs({5,15,60}) do run(fps,1) run(fps,-1) end
+-- A small advance per tick must not be rounded to a standstill.
+f.reset() b.reset() dirty={}
+local pushes=0
+for j=0,60 do
+  local p=packet(0,j/60,1)
+  p.vy=1
+  local _,_,q=b.receive(p,depth,dirty,j/60,7)
+  if q>0 then pushes=pushes+1 end
+end
+assert(pushes>=50,'slow bumper advances skipped: '..pushes)
 for sign=-1,1,2 do
   f.reset() b.reset() dirty={}
   for j=0,15 do
