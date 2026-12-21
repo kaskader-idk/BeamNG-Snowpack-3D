@@ -86,7 +86,7 @@ local function floorGap(left,right,l,r,dirty)
   return moved
 end
 
-local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor,collect)
+local function moveStep(parts,blade,fx,fy,depth,dirty,span,actor,collect)
   local n=#parts
   if n==0 then return 0 end
   local moving=false
@@ -257,6 +257,48 @@ local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor,collect)
   return pushes
 end
 
+-- Each pass can pick up the ridge from the previous pass. With a long
+-- graphics frame, rolling the entire swept volume onto the endpoint
+-- makes the ridge depend on the frame rate. Reuse measured endpoints
+-- (no extra rays or uploads) and advance the whole edge together.
+local function moveGroup(parts,blade,fx,fy,depth,dirty,span,actor,collect,dt)
+  -- A single contact spills sideways and has no advancing front.
+  local steps=#parts>=2 and min(4,math.floor(dt*60+.5)) or 1
+  if steps>1 then
+    local travel=0
+    for _,p in ipairs(parts) do
+      if p.push and not p.first then
+        travel=max(travel,(p.b.x-p.a.x)^2+(p.b.y-p.a.y)^2)
+      end
+    end
+    steps=min(steps,math.ceil(sqrt(travel)/.08))
+  end
+  if steps<=1 then return moveStep(parts,blade,fx,fy,depth,dirty,span,actor,collect) end
+  local area=actor.area
+  local moving={}
+  for i,p in ipairs(parts) do
+    moving[i]={a=p.a,source=p,push=p.push,first=p.first}
+  end
+  local pushes
+  for step=1,steps do
+    for _,q in ipairs(moving) do
+      local a,b=q.source.a,q.source.b
+      if step==steps or a==b then
+        q.b=b
+      else
+        local t=step/steps
+        q.b={x=lerp(a.x,b.x,t),y=lerp(a.y,b.y,t),h=lerp(a.h,b.h,t),
+          cut=lerp(a.cut,b.cut,t),thick=lerp(a.thick,b.thick,t)}
+      end
+    end
+    pushes=moveStep(moving,blade,fx,fy,depth,dirty,span,actor,collect)
+    for _,q in ipairs(moving) do q.a,q.first=q.b,false end
+  end
+  -- The resistance model expects volume per metre over this report.
+  actor.area=area+(actor.area-area)/steps
+  return pushes
+end
+
 function M.receive(packet, depth, dirty, simClock, vehicleId, intercept)
   local key=vehicleId or false
   local actor=vehicles[key]
@@ -331,8 +373,10 @@ function M.receive(packet, depth, dirty, simClock, vehicleId, intercept)
     called=true
     return intercept(packet,support,volume)
   end
-  local pushes = moveGroup(blade,true,fx,fy,depth,dirty,span,actor)
-               + moveGroup(body,false,fx,fy,depth,dirty,span,actor,intercept and collect)
+  local dt=actor.last and simClock-actor.last or 0
+  actor.last=simClock
+  local pushes = moveGroup(blade,true,fx,fy,depth,dirty,span,actor,nil,dt)
+               + moveGroup(body,false,fx,fy,depth,dirty,span,actor,intercept and collect,dt)
   if intercept and not called then collect(0) end
   actor.paths, actor.pushes, count = current, actor.pushes+pushes, count+pushes
   return pushes,support,actor.area
