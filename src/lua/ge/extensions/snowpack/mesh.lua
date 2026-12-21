@@ -2,6 +2,7 @@
 -- tiles use 8x8 quads. Tracks use 20x20 or 40x40 with stitched edges.
 local drift = require('snowpack/powder')
 local field = require('snowpack/field')
+local preview = require('snowpack/preview')
 local granular = require('snowpack/granular')
 local surface = require('snowpack/surface')
 local roads = require('snowpack/roads')
@@ -296,6 +297,7 @@ local function vertices(t, history, n, pool)
       local base = mix(H[a] or fallback, H[b] or fallback, H[c] or fallback, H[d] or fallback, u,v)
       local thick = mix(P[a],P[b],P[c],P[d],u,v)*factor
       local change = history and field.filtered(history, j*(fine/n)*(fine+1)+i*(fine/n)+1, base,depth) or 0
+      if t.grooves and thick>.003 then change=preview.sample(t.grooves,x,y,base,change) end
       local p, tex = verts[k], uvs[k]
       p.x, p.y = x, y
       if dx then
@@ -354,7 +356,7 @@ end
 local function geometry(t, history, low)
   -- The 20-cell grid straddles the 8-cell static grid. Keep whole
   -- subdivisions where a partial cell must meet a cut exactly.
-  local n = history and (low and not (t.contour or t.eaves) and fine/2 or fine) or coarse
+  local n = (history or t.grooves) and (low and not (t.contour or t.eaves) and fine/2 or fine) or coarse
   local pool = scratch(n)
   local part, corners, visible, good, base = pool.part, pool.corner, pool.visible, pool.valid, pool.base
   part.material = material
@@ -497,6 +499,8 @@ end
 -- Keep the actual mesh and sampled ground at the boundary. Merely changing
 -- ownership requires neither a new upload nor a second cast.
 local function keepTrack(t)
+  if t.drawnGrooves then t.dirty=true end
+  t.grooves,t.drawnGrooves=nil,nil
   if viewRange==0 or not t.cut or not field.lookup(t.k) then retire(t) return end
   if trackCount>=88 then
     local oldest
@@ -624,7 +628,8 @@ local function refresh(t,px,py,pz)
   local data=geometry(t,history,low)
   if data or not t.retry then
     stage(t,data)
-    local cut=data and (history or t.dirt or t.contour) and true or false
+    local cut=data and (history or t.grooves or t.dirt or t.contour) and true or false
+    t.drawnGrooves=t.grooves~=nil
     if cut~=t.cut and (cut or t.cut) then distant.track(t.tx,t.ty,cut) end
     t.cut=cut
     t.refine=low and history~=nil
@@ -634,7 +639,7 @@ local function refresh(t,px,py,pz)
   t.lastDraw=renderClock
 end
 
-function M.update(px,py,pz,dirty,dt,sim)
+function M.update(px,py,pz,dirty,dt,sim,wheels,time,lastReport)
   if not group then return end
   if hiddenFrames>0 then
     hiddenFrames=hiddenFrames-1
@@ -652,6 +657,7 @@ function M.update(px,py,pz,dirty,dt,sim)
   publish()
   lead(dx,dy,dt)
   move(px,py,pz)
+  preview.prepare(tiles,wheels,time,dx,dy,sim,frame,lastReport)
   renderClock=renderClock+(sim or 0)
   -- Relaxation can touch many old tiles every tick. A wheel or bumper
   -- crossing one of these tiles must always take priority over that work.
@@ -681,6 +687,10 @@ function M.update(px,py,pz,dirty,dt,sim)
       t.wait=(t.wait or 0)+1
       local d2=(t.x+size*.5-px)^2+(t.y+size*.5-py)^2
       local fresh=t.stamped and (t.wheelFrame==frame and 194 or 160) or 0
+      -- At 120 km/h the tyre can reach a tile outside the current 3x3
+      -- core by the time the GPU displays this mesh. Submit its tip first
+      -- so that the distant layer's corresponding cutout is ready too.
+      if t.tip==frame then fresh=250 end
       -- When both axles straddle a seam, put the leading tyres first.
       -- A waiting tile can use the fourth slot on the following frame.
       t.leading=t.wheelFrame==frame and (t.x+size*.5-px)*dx+(t.y+size*.5-py)*dy>=0
@@ -695,7 +705,7 @@ function M.update(px,py,pz,dirty,dt,sim)
   for i=1,contactBudget do
     local nextTile
     for _,t in pairs(tiles) do
-      if t.dirty and (i<=budget or (t.stamped and t.near and
+      if t.dirty and (i<=budget or t.tip==frame or (t.stamped and t.near and
           (not fast or longStep or t.leading or t.wait>1))) and
           (not t.due or (t.stamped and not t.blank and not t.follow and t.due<frame+uploadDelay)) and
           (not nextTile or t.priority<nextTile.priority) then nextTile=t end

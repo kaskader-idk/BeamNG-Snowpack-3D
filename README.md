@@ -31,6 +31,8 @@ Während der Fahrt erfasst die Mod Räder, Unterboden und Pflug des Spielerfahrz
 
 Frische Spuren haben Vorrang. Beim Fahren nutzt die Grafik für verformte Flächen meist ein 16-cm-Raster. Die Physik behält ihre 8-cm-Auflösung. Im Stand kehrt die Grafik am Fahrzeug zu 8 cm zurück. Die Mod bündelt Änderungen an nachrutschenden Wällen und verschiebt bei schneller Fahrt die Verfeinerung ebener Hintergrundflächen. Die Zähler `reports` und `bodyReports` in `snowpackLayer.status()` zeigen die eingegangenen Rad- und Karosseriemeldungen.
 
+Bei verspäteten Fahrzeugdaten gleicht die Mod die Kontakte des Spielerfahrzeugs direkt vor der Bildausgabe mit seiner aktuellen Position ab. Bis die neue Schneeoberfläche sichtbar ist, verlängert die Grafik jede Reifenspur in der zuletzt gemessenen Bewegungsrichtung um bis zu zwei Bilder, höchstens drei Meter. Bei einem Richtungswechsel, fehlendem Kontakt oder großen Zeitsprüngen entfällt diese Vorschau. Die dauerhafte Spur und der Fahrwiderstand folgen den gemessenen Kontakten. Bei sehr niedriger Bildrate kann eine Lücke bleiben.
+
 ### Schneestau und Durchdrehen (#22)
 
 Der Schnee staut sich beim Vorwärtsfahren vor der Stoßstange, beim Rückwärtsfahren am Heck. Die Mod reserviert dafür Kontaktpunkte an beiden Fahrzeugenden. Sie schätzt den zusätzlichen Fahrwiderstand aus dem pro Meter verschobenen Schnee und der Geschwindigkeit. Bei gleichem Fahrzeug kostet eine tiefe, frische Schicht dadurch mehr Kraft als eine geräumte Spur. Der Anteil für das Schieben ist auf 2,35 m/s² begrenzt. `snowpackLayer.setDrag(0)` schaltet auch diesen Anteil aus.

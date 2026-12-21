@@ -32,6 +32,7 @@ local prev, dirty, reports, presses, lastDrag = {}, {}, 0, 0, 0
 local simClock, lastReport = 0, 0
 local tyreCut,tyreBanks,tyreCarry,tyreThrown,ploughArea=0,0,0,0,0
 local bodyReports,lastBody=0,0
+local wheelPose,bodyPose
 local function finite(n) return type(n)=='number' and n > -1e7 and n < 1e7 end
 
 local function land(x,y,z,volume)
@@ -48,6 +49,7 @@ local function detach()
 end
 
 local function release()
+  wheelPose,bodyPose=nil,nil
   granular.hold()
   ploughArea=0
   bodyReports,lastBody=0,0
@@ -143,9 +145,16 @@ local function sync()
   end
 end
 
--- Vehicle Lua messages can arrive one simulation step behind GE. Translate
--- both sets of contact points by the same measured origin delta. Never
--- extrapolate past the current position or link a reset to a previous run.
+-- Vehicle Lua messages arrive before the current physics step completes.
+-- Apply the actual origin delta immediately before drawing. Never advance
+-- forces or the persistent field past the position of the vehicle.
+local function lagging(id,origin)
+  -- Keep immediate feedback when vehicle and GE are already in sync,
+  -- especially at rest where suspension support must not wait a frame.
+  if not (active and vid and id==vid and centre and type(origin)=='table'
+      and finite(origin[1]) and finite(origin[2])) then return false end
+  return (origin[1]-centre.x)^2+(origin[2]-centre.y)^2>.025^2
+end
 local function align(v,packet,origin,stride)
   if type(origin)~='table' or not (finite(origin[1]) and finite(origin[2]) and finite(origin[3])) then return end
   local p=v:getPosition()
@@ -222,7 +231,13 @@ local function contacts(id, packet, origin)
             tyreThrown=tyreThrown+thrown
             tyreCut,tyreBanks,tyreCarry=tyreCut+cut,tyreBanks+banks,tyreCarry+captured
             presses = presses+1
-            now[wheel] = {x=x, y=y, z=h, time=simClock, load=reference, cover=cover,sink=contact and contact.sink}
+            local stamp={x=x, y=y, z=h, time=simClock, load=reference, cover=cover,sink=contact and contact.sink}
+            if old and not other and distance>.0025 then
+              stamp.dx,stamp.dy=x-old.x,y-old.y
+              stamp.width=width
+              stamp.rut=contact and contact.sink or -field.displacement(x,y,h)
+            end
+            now[wheel]=stamp
           else
             if not other then clumps.contact(wheel,x,y,h,width,slip,cover,fresh,0) end
             old.load=reference
@@ -239,6 +254,11 @@ local function contacts(id, packet, origin)
 end
 
 function M.receive(id, packet,origin)
+  if lagging(id,origin) then
+    wheelPose={id,packet,origin}
+    return
+  end
+  if id==vid then wheelPose=nil end
   local ok, err = pcall(contacts,id,packet,origin)
   if not ok then fault(err) end
 end
@@ -264,6 +284,11 @@ local function underside(id,packet,origin)
   end
 end
 function M.receiveBody(id,packet,origin)
+  if lagging(id,origin) then
+    bodyPose={id,packet,origin}
+    return
+  end
+  if id==vid then bodyPose=nil end
   local ok,err=pcall(underside,id,packet,origin)
   if not ok then fault(err) end
 end
@@ -306,12 +331,19 @@ local function tick(dt, sim)
     mesh.start(depth,roadStage,viewRange)
     traffic.reset()
     prev = {}
+    wheelPose,bodyPose=nil,nil
     body.reset()
     clumps.reset()
   end
   centre = {x=p.x,y=p.y,z=p.z}
+  -- Keep the order of the combined vehicle packet. A blade or bumper
+  -- opens the path before the tyres sample it, including in reverse.
+  local hull,wheels=bodyPose,wheelPose
+  bodyPose,wheelPose=nil,nil
+  if hull and hull[1]==id then underside(id,hull[2],hull[3]) end
+  if wheels and wheels[1]==id then contacts(id,wheels[2],wheels[3]) end
   traffic.update(dt or 0,vid,p,ai)
-  mesh.update(p.x,p.y,p.z,dirty,dt,sim)
+  mesh.update(p.x,p.y,p.z,dirty,dt,sim,prev,simClock,lastReport)
   local snowfall=weather.snowfall and min(1,max(0,tonumber(weather.intensity) or .45)) or 0
   clumps.update(v,sim,land,snowfall)
 end
@@ -423,6 +455,7 @@ end
 function M.onVehicleDestroyed(id)
   traffic.drop(id,true)
   if vid==id then
+    wheelPose,bodyPose=nil,nil
     granular.hold()
     ploughArea=0
     bodyReports,lastBody=0,0
