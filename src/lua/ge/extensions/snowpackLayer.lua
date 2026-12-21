@@ -7,6 +7,7 @@ local clumps = require('snowpack/clumps')
 local powder = require('snowpack/powder')
 local field = require('snowpack/field')
 local granular = require('snowpack/granular')
+local bearing = require('snowpack/bearing')
 local body = require('snowpack/body')
 local mesh = require('snowpack/mesh')
 local surface = require('snowpack/surface')
@@ -29,6 +30,9 @@ local vid, signature, centre, depth, roadStage
 local viewRange=190
 local prev, dirty, reports, presses, lastDrag = {}, {}, 0, 0, 0
 local simClock, lastReport = 0, 0
+local tyreCut,tyreBanks,tyreCarry,tyreThrown,ploughArea=0,0,0,0,0
+local bodyReports,lastBody=0,0
+local wheelPose,bodyPose
 local function finite(n) return type(n)=='number' and n > -1e7 and n < 1e7 end
 
 local function land(x,y,z,volume)
@@ -45,6 +49,10 @@ local function detach()
 end
 
 local function release()
+  wheelPose,bodyPose=nil,nil
+  granular.hold()
+  ploughArea=0
+  bodyReports,lastBody=0,0
   traffic.reset()
   body.reset()
   clumps.reset()
@@ -132,13 +140,21 @@ local function sync()
     mesh.start(metres, stage, viewRange)
     active, signature, depth, roadStage = true, id, metres, stage
     reports, presses, lastDrag = 0, 0, 0
+    tyreCut,tyreBanks,tyreCarry,tyreThrown,ploughArea=0,0,0,0,0
     log('I','snowpackLayer',string.format('3D cover %.1f cm, road stage %d', metres*100, stage))
   end
 end
 
--- Vehicle Lua messages can arrive one simulation step behind GE. Translate
--- both sets of contact points by the same measured origin delta. Never
--- extrapolate past the current position or link a reset to a previous run.
+-- Vehicle Lua messages arrive before the current physics step completes.
+-- Apply the actual origin delta immediately before drawing. Never advance
+-- forces or the persistent field past the position of the vehicle.
+local function lagging(id,origin)
+  -- Keep immediate feedback when vehicle and GE are already in sync,
+  -- especially at rest where suspension support must not wait a frame.
+  if not (active and vid and id==vid and centre and type(origin)=='table'
+      and finite(origin[1]) and finite(origin[2])) then return false end
+  return (origin[1]-centre.x)^2+(origin[2]-centre.y)^2>.025^2
+end
 local function align(v,packet,origin,stride)
   if type(origin)~='table' or not (finite(origin[1]) and finite(origin[2]) and finite(origin[3])) then return end
   local p=v:getPosition()
@@ -156,6 +172,8 @@ local function contacts(id, packet, origin)
   local v = be:getObjectByID(id)
   if not v then return end
   local now, forces, metres, peak = {}, {}, {}, 0
+  local probes=not other and type(packet.tyres)=='table' and packet.tyres
+  local beds={}
   local history=other and other.prev or prev
   align(v,packet,origin,7)
   local elapsed=simClock-(other and other.last or lastReport)
@@ -168,49 +186,79 @@ local function contacts(id, packet, origin)
     local wheel, x, y, z, width, load, slip = packet[i],packet[i+1],packet[i+2],packet[i+3],packet[i+4],packet[i+5],packet[i+6]
     if finite(wheel) and wheel%1==0 and finite(x) and finite(y) and finite(z)
       and finite(width) and finite(load) and load>30 and finite(slip) then
-      local h, mask = surface.contact(x,y,z)
+      local probe=probes and probes[wheel]
+      -- The parent's deep ground model can already sink a loaded tyre
+      -- 12 cm below the collision plane. Keep this allowance wheel-only.
+      local h, mask = surface.contact(x,y,z,probe and depth or nil,probe and .22 or nil)
       if h then
-        if not other and mesh.confirm then mesh.confirm(x,y,h) end
         local old = history[wheel]
         local distance = old and ((x-old.x)^2+(y-old.y)^2) or 0
         if old and (distance > span*span or abs(h-old.z)>1.8) then old = nil end
-        local fresh = field.looseness(x,y,h)
-        local localDepth = depth*powder.factor(x,y)
-        local cover=localDepth*mask
-        metres[#metres+1]=string.format('[%d]=%.4f',wheel,cover)
-        local strength = min(1,cover/0.15) * drag * (0.08 + 0.92*fresh)
-        if strength>0 then
-          forces[#forces+1] = string.format('[%d]=%.4f',wheel,strength)
-          peak = max(peak,strength)
-        end
-        -- A briefly unloaded tyre leaves a shallower mark. Keep its load
-        -- reference with this vehicle's contact, so a gap resets it and
-        -- other vehicles with the same wheel number cannot affect it.
-        local reference=old and max(load,old.load*(1-elapsed)) or load
-        if not old or distance > 0.025^2 or (slip>1.3 and simClock-old.time>0.08)
-            or simClock-old.time > min(1,lifetime*0.02) then
-          local a = old or {x=x, y=y, z=h}
-          local function collect(volume)
-            return clumps.contact(wheel,x,y,h,width,slip,cover,fresh,volume)
+        local cover=depth*powder.factor(x,y)*mask
+        local contact=probe and bearing.sample(probe,x,y,z,h,cover,width,load,slip,old,drag,elapsed)
+        if not probe or contact then
+          if not other and mesh.confirm then mesh.confirm(x,y,h) end
+          local fresh = field.looseness(x,y,h)
+          if contact then
+            beds[#beds+1]=string.format('[%d]={%.4f,%.4f,%.4f,%.5f,%.5f,%.5f,%.4f,%.4f}',
+              wheel,x,y,contact.bed,contact.rolling,contact.gradeX,contact.gradeY,contact.sink,contact.capacity)
           end
-          field.press(a.x,a.y,a.z,x,y,h,width,load,slip,dirty,span,load<.55*reference,
-            a.cover or cover,cover,not other and collect)
-          presses = presses+1
-          now[wheel] = {x=x, y=y, z=h, time=simClock, load=reference, cover=cover}
-        else
-          if not other then clumps.contact(wheel,x,y,h,width,slip,cover,fresh,0) end
-          old.load=reference
-          now[wheel] = old
+          metres[#metres+1]=string.format('[%d]=%.4f',wheel,cover)
+          local strength = min(1,cover/0.15) * drag * (0.08 + 0.92*fresh)
+          if strength>0 then
+            -- The physics hook already provides drag for supported tyres.
+            if not contact then forces[#forces+1] = string.format('[%d]=%.4f',wheel,strength) end
+            peak = max(peak,strength)
+          end
+          -- A briefly unloaded tyre leaves a shallower mark. Keep its load
+          -- reference with this vehicle's contact, so a gap resets it and
+          -- other vehicles with the same wheel number cannot affect it.
+          local reference=old and max(load,old.load*(1-elapsed)) or load
+          local excess=contact and finite(probe[4]) and abs(probe[4]) or slip
+          local stride=contact and speed>.10 and .004 or .025
+          -- The sender already limits wheelspin to the contact cadence.
+          -- A second time gate would drop short intervals at uneven FPS.
+          if not old or distance > stride^2 or (excess>.7 and simClock>old.time)
+              or simClock-old.time > min(1,lifetime*0.02) then
+            local a = old or {x=x, y=y, z=h}
+            local function collect(volume)
+              return clumps.contact(wheel,x,y,h,width,slip,cover,fresh,volume)
+            end
+            local throw=contact and finite(probe[4]) and (probe[4]<0 and -contact.throw or contact.throw) or 0
+            local cut,banks,captured,thrown=field.press(a.x,a.y,a.z,x,y,h,width,load,excess,dirty,span,load<.55*reference,
+              a.cover or cover,cover,not other and collect,contact and contact.sink,a.sink,
+              contact and contact.fx,contact and contact.fy,throw)
+            tyreThrown=tyreThrown+thrown
+            tyreCut,tyreBanks,tyreCarry=tyreCut+cut,tyreBanks+banks,tyreCarry+captured
+            presses = presses+1
+            local stamp={x=x, y=y, z=h, time=simClock, load=reference, cover=cover,sink=contact and contact.sink}
+            if old and not other and distance>.0025 then
+              stamp.dx,stamp.dy=x-old.x,y-old.y
+              stamp.width=width
+              stamp.rut=contact and contact.sink or -field.displacement(x,y,h)
+            end
+            now[wheel]=stamp
+          else
+            if not other then clumps.contact(wheel,x,y,h,width,slip,cover,fresh,0) end
+            old.load=reference
+            now[wheel] = old
+          end
+          if contact then now[wheel].dig=contact.dig end
         end
       end
     end
   end
   if other then other.prev=now else prev, lastDrag = now, peak end
   v:queueLuaCommand('if snowpackWheels then snowpackWheels.resistance({'..table.concat(forces,',')..
-    '},{'..table.concat(metres,',')..'},"'..grip..'") end')
+    '},{'..table.concat(metres,',')..'},"'..grip..'",{'..table.concat(beds,',')..'}) end')
 end
 
 function M.receive(id, packet,origin)
+  if lagging(id,origin) then
+    wheelPose={id,packet,origin}
+    return
+  end
+  if id==vid then wheelPose=nil end
   local ok, err = pcall(contacts,id,packet,origin)
   if not ok then fault(err) end
 end
@@ -220,16 +268,27 @@ local function underside(id,packet,origin)
   local v=be:getObjectByID(id)
   if not v then return end
   align(v,packet,origin,4)
-  local _,heights=body.receive(packet,depth,dirty,simClock,id,id==vid and clumps.sweep)
+  local _,heights,section=body.receive(packet,depth,dirty,simClock,id,id==vid and clumps.sweep)
+  if id==vid then
+    granular.hold(packet,heights)
+    ploughArea=section or 0
+    bodyReports,lastBody=bodyReports+1,simClock
+  end
   if heights then
     local points={}
     for node,z in pairs(heights) do
       if finite(node) and finite(z) then points[#points+1]=string.format('[%d]=%.4f',node,z) end
     end
-    v:queueLuaCommand('if snowpackWheels then snowpackWheels.support({'..table.concat(points,',')..'}) end')
+    local area=id==vid and ploughArea*drag or 0
+    v:queueLuaCommand('if snowpackWheels then snowpackWheels.support({'..table.concat(points,',')..'},'..string.format('%.5f',area)..') end')
   end
 end
 function M.receiveBody(id,packet,origin)
+  if lagging(id,origin) then
+    bodyPose={id,packet,origin}
+    return
+  end
+  if id==vid then bodyPose=nil end
   local ok,err=pcall(underside,id,packet,origin)
   if not ok then fault(err) end
 end
@@ -272,12 +331,19 @@ local function tick(dt, sim)
     mesh.start(depth,roadStage,viewRange)
     traffic.reset()
     prev = {}
+    wheelPose,bodyPose=nil,nil
     body.reset()
     clumps.reset()
   end
   centre = {x=p.x,y=p.y,z=p.z}
+  -- Keep the order of the combined vehicle packet. A blade or bumper
+  -- opens the path before the tyres sample it, including in reverse.
+  local hull,wheels=bodyPose,wheelPose
+  bodyPose,wheelPose=nil,nil
+  if hull and hull[1]==id then underside(id,hull[2],hull[3]) end
+  if wheels and wheels[1]==id then contacts(id,wheels[2],wheels[3]) end
   traffic.update(dt or 0,vid,p,ai)
-  mesh.update(p.x,p.y,p.z,dirty,dt,sim)
+  mesh.update(p.x,p.y,p.z,dirty,dt,sim,prev,simClock,lastReport)
   local snowfall=weather.snowfall and min(1,max(0,tonumber(weather.intensity) or .45)) or 0
   clumps.update(v,sim,land,snowfall)
 end
@@ -294,13 +360,27 @@ function M.status()
   local blocks,flow=granular.stats()
   local attached,airborne=0,0
   if clumps.inventory then attached,airborne=clumps.inventory() end
-  return {flowBlocks=blocks,flowVolume=flow,attached=attached,airborne=airborne,active=active, traffic=traffic.count(), trafficReports=trafficReports, coreReady=core, triangles=tris, meshes=count, builds=builds, reports=reports, presses=presses,
+  local _,_,_,front=body.balance(vid)
+  return {frontVolume=front or 0,ploughArea=ploughArea,flowBlocks=blocks,flowVolume=flow,attached=attached,airborne=airborne,active=active, traffic=traffic.count(), trafficReports=trafficReports, coreReady=core, triangles=tris, meshes=count, builds=builds, reports=reports, presses=presses,
     canopy=require('snowpack/trees').status(),panels=clumps.status and clumps.status(),
-    range=viewRange, clumps=clumps.count(), bodyPresses=body.count(), distant=farCount or 0, queued=queued or 0, trails=trailCount or 0,
+    range=viewRange, clumps=clumps.count(), bodyPresses=body.count(), bodyReports=bodyReports, distant=farCount or 0, queued=queued or 0, trails=trailCount or 0,
+    tyreVolume={cut=tyreCut,banks=tyreBanks,packed=tyreCut-tyreBanks-tyreCarry,carried=tyreCarry,thrown=tyreThrown},
     lastDrag=lastDrag, tiles=field.count(), depthCm=active and depth*100 or 0, failed=failed}
 end
 
 -- Optional per-session overrides from the GE Lua console.
+-- Keep the console probe available without formatting a log message
+-- or copying per-wheel telemetry on each simulation step.
+function M.diagnose()
+  local s=M.status()
+  local moved,placed,packed,front=body.balance(vid)
+  log('I','snowpackLayer',string.format(
+    'diag active=%s packets=%d lastAt=%.2f moved=%.4f placed=%.4f net=%.4f wave=%.4f bodyPresses=%d tiles=%d depth=%.1fcm area=%.3f thrown=%.4f flow=%.4f',
+    tostring(s.active),bodyReports,lastBody,moved,placed,packed,front,s.bodyPresses,s.tiles,
+    s.depthCm,s.ploughArea,s.tyreVolume.thrown,s.flowVolume))
+  return s
+end
+
 function M.setRange(metres)
   if not finite(metres) then return end
   local r=metres<=0 and 0 or min(260,max(65,metres))
@@ -375,6 +455,10 @@ end
 function M.onVehicleDestroyed(id)
   traffic.drop(id,true)
   if vid==id then
+    wheelPose,bodyPose=nil,nil
+    granular.hold()
+    ploughArea=0
+    bodyReports,lastBody=0,0
     traffic.reset()
     vid, prev, centre, lastDrag = nil, {}, nil, 0
     body.reset()

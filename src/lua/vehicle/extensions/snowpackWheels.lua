@@ -1,14 +1,16 @@
--- Snowpack: live tyre and underside samples, powder drag and soft support.
+-- Snowpack: live tyre and body samples, powder drag and soft support.
 local M = {}
-local interval, timeout = 1 / 30, 0.18
-local active, anyGround, untilSample, age = false, false, 0, timeout
+local playerPeriod, timeout = 1 / 60, 0.18
+local active, anyGround, untilSample, age, idleWheels = false, false, 0, timeout, false
 local snow, touching, strength = {}, {}, {}
 local abs, min, max, sqrt = math.abs, math.min, math.max, math.sqrt
-local underside, bodyTimer, bodySent, parked = {}, 0, false, false
+local underside, bodyTimer, bodySent, parked, lastSteering = {}, 0, false, false, nil
 local propNodes
+local shell, tilted, supportCount
 local remote, mass, footprint, spring, nodeMass, ids = false, 0, 0, nil, {}, {}
 local supports, supportAge = {}, 1
 local covered, gripMode, fallback, slippery = {}, nil, {}, {}
+local tyres, useTyres
 
 local function finite(n)
   return type(n) == "number" and n > -1e8 and n < 1e8
@@ -21,17 +23,32 @@ local function anchor(origin)
   return ""
 end
 
-local function send(data,origin)
-  obj:queueGameEngineLua(string.format(
+-- Both samples describe the same pose. Submit a single GE command when
+-- they coincide, preserving the order (chassis opens a path for tyres).
+local function send(data,origin,body)
+  if not (body or data) then return end
+  local id,at=obj:getID(),anchor(origin)
+  local command=data and string.format(
     "if snowpackLayer and snowpackLayer.receive then snowpackLayer.receive(%d,{%s}%s) end",
-    obj:getID(), data, anchor(origin)))
+    id,data,at) or ""
+  if body then
+    bodySent=body~=""
+    command=string.format(
+      "if snowpackLayer and snowpackLayer.receiveBody then snowpackLayer.receiveBody(%d,{%s}%s) end %s",
+      id,body,at,command)
+  end
+  obj:queueGameEngineLua(command)
 end
 
-local function sendBody(data,origin)
-  obj:queueGameEngineLua(string.format(
-    "if snowpackLayer and snowpackLayer.receiveBody then snowpackLayer.receiveBody(%d,{%s}%s) end",
-    obj:getID(), data, anchor(origin)))
-  bodySent = data ~= ""
+-- One live pose per graphics tick. Keep the fractional period at high
+-- FPS and skip duplicate samples of the same pose after a long frame.
+local function schedule(remaining,dt,period,wake)
+  if wake or remaining==0 then return period,true end
+  remaining=remaining-dt
+  if remaining>1e-8 then return remaining,false end
+  -- Carry at most one missed interval across a slow frame. Modulo
+  -- would discard the next live pose when frame times straddle 60 Hz.
+  return max(1e-9,remaining+period),true
 end
 
 local function bladeName(s)
@@ -80,6 +97,36 @@ local function propEnvelope(nodes, floorIds)
   return probes
 end
 
+-- Keep an envelope of real collision nodes on all six sides. Internal
+-- nodes, wheels and special cutting edges must not fill a roof or door.
+-- At most 2*(5*8+5*8+5*5) candidates even for a dense vehicle mod.
+local function makeShell(nodes)
+  local result={points={},bins={},blades={},active={}}
+  local function face(u,w,d,cols,rows)
+    local x0,y0,x1,y1=math.huge,math.huge,-math.huge,-math.huge
+    for _,node in ipairs(nodes) do
+      local x,y=node.pos[u],node.pos[w]
+      x0,x1,y0,y1=min(x0,x),max(x1,x),min(y0,y),max(y1,y)
+    end
+    local low,high={},{}
+    local sx,sy=(cols-.001)/max(.01,x1-x0),(rows-.001)/max(.01,y1-y0)
+    for _,node in ipairs(nodes) do
+      local p=node.pos
+      local k=math.floor((p[u]-x0)*sx)+cols*math.floor((p[w]-y0)*sy)
+      local a,b=low[k],high[k]
+      if not a or p[d]<a.pos[d] or (p[d]==a.pos[d] and node.cid<a.cid) then low[k]=node end
+      if not b or p[d]>b.pos[d] or (p[d]==b.pos[d] and node.cid<b.cid) then high[k]=node end
+    end
+    for _,grid in ipairs({low,high}) do
+      for _,node in pairs(grid) do result.points[node.cid]={id=node.cid} end
+    end
+  end
+  face('x','y','z',5,8)
+  face('z','y','x',5,8)
+  face('x','z','y',5,5)
+  return result
+end
+
 -- Select low, collidable JBeam nodes once in vehicle-local rest coordinates.
 -- Sampling their live world positions then follows pitch, roll and damage.
 local function findUnderside()
@@ -93,7 +140,7 @@ local function findUnderside()
     if w.node2 then skip[w.node2] = true end
     for _, cid in pairs(w.nodes or {}) do skip[cid] = true end
   end
-  local prop = not next(skip) and {} or nil
+  local prop, collidable = not next(skip), {}
   for _, node in pairs(nodes) do
     local p, id = node.pos, node.cid
     if finite(id) and obj.getNodeMass then
@@ -110,7 +157,7 @@ local function findUnderside()
         blade[#blade+1] = node
         left, right = math.min(left,p.x),math.max(right,p.x)
       else
-        if prop then prop[#prop+1]=node end
+        collidable[#collidable+1]=node
         local col, row = math.floor(p.x / 0.32), math.floor(p.y / 0.68)
         local key = col * 1048576 + row
         xmin,xmax,ymin,ymax = min(xmin,p.x),max(xmax,p.x),min(ymin,p.y),max(ymax,p.y)
@@ -151,6 +198,25 @@ local function findUnderside()
   if #candidates>0 then
     local limit = candidates[1].z + (span>6 and .78 or .52)
     local rows = max(1,min(14,math.ceil(span/.95)))
+    -- A low axle often wins the entire last row. Reserve both ends of
+    -- each bumper from the unbinned nodes, so the wave rolls in front
+    -- of the vehicle even when the frame sits below the bumper.
+    if not prop and span>1.5 then
+      local tips={}
+      for _,node in ipairs(collidable) do
+        local p,id=node.pos,node.cid
+        local gap=min(p.y-ymin,ymax-p.y)
+        if gap<=.42 and p.z<=limit+.25 then
+          local slot=(p.y-ymin<span*.5 and 1 or 3)+(p.x>(xmin+xmax)*.5 and 1 or 0)
+          local score=p.z+gap*1.7-.12*abs(p.x-(xmin+xmax)*.5)
+          local t=tips[slot]
+          if not t or score<t.score or (score==t.score and id<t.id) then
+            tips[slot]={id=id,score=score}
+          end
+        end
+      end
+      for i=1,4 do if tips[i] then take(tips[i]) end end
+    end
     for _, node in ipairs(candidates) do
       if node.z > limit then break end
       if not seen[node.col] then take(node) seen[node.col]=true end
@@ -164,7 +230,13 @@ local function findUnderside()
       if #result>=budget or node.z>limit then break end
       take(node)
     end
-    if prop and #blade==0 then propNodes=propEnvelope(prop,result) end
+    if prop and #blade==0 then propNodes=propEnvelope(collidable,result)
+    elseif not prop and obj.getDirectionVectorUp then
+      shell=makeShell(collidable)
+      for _,id in ipairs(result) do
+        if id<0 then shell.blades[#shell.blades+1]=id end
+      end
+    end
   end
   for _,cid in ipairs(result) do ids[cid] = cid<0 and -1-cid or cid end
   return result
@@ -229,48 +301,134 @@ local function sampleProp()
   for id in pairs(supports) do if not ids[id] then supports[id]=nil end end
 end
 
-local function sampleBody(dt)
-  if not propNodes and #underside == 0 then return end
-  local vel = obj:getVelocity()
-  local stationary = vel:squaredLength() < 0.01
-  if stationary and propNodes and obj.getNodeVelocityVector then
+-- Project live positions (including damage) onto the horizontal plane.
+-- On each line of sight from below only the lowest node can bear on snow.
+-- Keep the same 40-contact packet budget, including any plough.
+local function sampleShell(dir,up)
+  local fx,fy=dir.x,dir.y
+  if fx*fx+fy*fy<.20 then fx,fy=up.x,up.y end
+  local len=max(.001,sqrt(fx*fx+fy*fy))
+  fx,fy=fx/len,fy/len
+  local x0,y0,x1,y1=math.huge,math.huge,-math.huge,-math.huge
+  local cols,rows=5,math.floor((40-#shell.blades)/5)
+  local bins=shell.bins
+  for cid in pairs(shell.active) do shell.active[cid]=nil end
+  for i=1,cols*rows do bins[i]=nil end
+  for id,n in pairs(shell.points) do
+    local p=obj:getNodePosition(id)
+    n.valid=p and p:squaredLength()<1600
+    if n.valid then
+      n.x,n.y,n.z=p.x,p.y,p.z
+      n.side,n.along=fx*n.y-fy*n.x,fx*n.x+fy*n.y
+      x0,x1=min(x0,n.side),max(x1,n.side)
+      y0,y1=min(y0,n.along),max(y1,n.along)
+    end
+  end
+  local sx,sy=(cols-.001)/max(.01,x1-x0),(rows-.001)/max(.01,y1-y0)
+  for _,n in pairs(shell.points) do
+    if n.valid then
+      local k=1+math.floor((n.side-x0)*sx)+cols*math.floor((n.along-y0)*sy)
+      local other=bins[k]
+      if not other or n.z<other.z or (n.z==other.z and n.id<other.id) then bins[k]=n end
+    end
+  end
+  return bins,cols*rows,fx,fy
+end
+
+local function still(vel)
+  if vel:squaredLength() >= .03^2 then return false end
+  if shell and obj.getNodeVelocityVector then
+    -- Rolling in place can leave the reference point nearly stationary.
+    for i=1,min(4,#underside) do
+      local u=obj:getNodeVelocityVector(ids[underside[i]])
+      if u and u:squaredLength()>.01 then return false end
+    end
+  end
+  if propNodes and obj.getNodeVelocityVector then
     -- A prop turning around its centre has little translational velocity.
     for i=1,min(2,#propNodes) do
       local u=obj:getNodeVelocityVector(propNodes[i].id)
-      if u and u:squaredLength()>.01 then stationary=false break end
+      if u and u:squaredLength()>.01 then return false end
+    end
+  elseif not propNodes and underside[1] and underside[1]<0 and obj.getNodeVelocityVector then
+    -- A plough can be raised or lowered while the truck is stopped.
+    local u=obj:getNodeVelocityVector(-1-underside[1])
+    if u and u:squaredLength()>.01 then return false end
+  end
+  if not remote and electrics and electrics.values then
+    local steering=electrics.values.steering or electrics.values.steering_input
+    if finite(steering) then
+      local turning=lastSteering and abs(steering-lastSteering)>.0001
+      lastSteering=steering
+      if turning then return false end
     end
   end
-  -- Leave the slow parked cadence immediately when the vehicle moves.
-  if parked and not stationary then bodyTimer = 0 end
-  parked = stationary
-  if bodyTimer > 0 then bodyTimer = bodyTimer - dt end
-  if bodyTimer > 1e-8 then return end
-  if propNodes then sampleProp() end
-  local rate = spring and spring>0 and 1/20 or stationary and .20
-    or not propNodes and underside[1]<0 and 1/30 or remote and 1/10 or 1/15
-  bodyTimer = math.max(0,bodyTimer + rate)
-  local origin, parts = obj:getPosition(), {}
-  for _, point in ipairs(underside) do
-    local cid = propNodes and point.id or point
-    local p = propNodes and point or obj:getNodePosition(cid<0 and -1-cid or cid)
-    if p and (propNodes or p:squaredLength() < 1600) then
-      local x,y,z=p.x+origin.x,p.y+origin.y,p.z+origin.z
-      if finite(x) and finite(y) and finite(z) then
-        parts[#parts+1] = string.format("%d,%.4f,%.4f,%.4f",cid,x,y,z)
+  return true
+end
+
+local parts={}
+local function emit(n,cid,p,origin)
+  local x,y,z=p.x+origin.x,p.y+origin.y,p.z+origin.z
+  if finite(x) and finite(y) and finite(z) then
+    n=n+1
+    parts[n]=string.format("%d,%.4f,%.4f,%.4f",cid,x,y,z)
+  end
+  return n
+end
+local function sampleBody(dt,vel,stationary,wake)
+  if not propNodes and #underside == 0 then return end
+  local rate=spring and spring>0 and 1/20 or stationary and .20
+    or remote and 1/10 or playerPeriod
+  local due
+  bodyTimer,due=schedule(bodyTimer,dt,rate,wake)
+  if not due then return end
+  if propNodes then
+    sampleProp()
+    -- The first pose establishes a prop's spring and support area.
+    if spring and spring>0 then bodyTimer=min(bodyTimer,1/20) end
+  end
+  local origin,n=obj:getPosition(),0
+  local dir=obj.getDirectionVector and obj:getDirectionVector()
+  local up=shell and obj:getDirectionVectorUp()
+  -- Hysteresis keeps normal road camber and suspension travel on the
+  -- cheaper floor sampler. No extra node scans during ordinary driving.
+  local useShell=up and dir and up.z<(tilted and .90 or .82)
+  if tilted~=useShell then supports={} tilted=useShell end
+  local fx,fy=dir and dir.x,dir and dir.y
+  for _, point in ipairs(tilted and shell.blades or underside) do
+    if propNodes then n=emit(n,point.id,point,origin)
+    else
+      local p=obj:getNodePosition(ids[point])
+      if p and p:squaredLength()<1600 then n=emit(n,point,p,origin) end
+    end
+  end
+  if tilted then
+    local bins,total
+    bins,total,fx,fy=sampleShell(dir,up)
+    for i=1,total do
+      local point=bins[i]
+      if point then
+        n=emit(n,point.id,point,origin)
+        shell.active[point.id]=point.id
       end
     end
+    for id in pairs(supports) do
+      if not shell.active[id] and not ids[-1-id] then supports[id]=nil end
+    end
   end
-  if #parts>0 then
-    if spring then parts[#parts+1]=string.format("spring=%.4f",spring) end
-    local dir = obj.getDirectionVector and obj:getDirectionVector()
-    if dir and finite(dir.x) and finite(dir.y) then
-      parts[#parts+1] = string.format("fx=%.5f,fy=%.5f",dir.x,dir.y)
+  supportCount=n
+  if n>0 then
+    if spring then n=n+1 parts[n]=string.format("spring=%.4f",spring) end
+    if finite(fx) and finite(fy) then
+      n=n+1
+      parts[n] = string.format("fx=%.5f,fy=%.5f",fx,fy)
     end
     if finite(vel.x) and finite(vel.y) then
-      parts[#parts+1] = string.format("vx=%.3f,vy=%.3f",vel.x,vel.y)
+      n=n+1
+      parts[n] = string.format("vx=%.3f,vy=%.3f",vel.x,vel.y)
     end
   end
-  sendBody(table.concat(parts,","),origin)
+  return table.concat(parts,",",1,n),origin,dir
 end
 
 -- Some bridge and cobbled road meshes keep their dry ground model. Only
@@ -327,12 +485,14 @@ local function grip(index,w,dt)
 end
 
 local function reset()
-  if next(touching) then send("") end
-  if bodySent then sendBody("") end
+  if tyres then tyres.reset() end
+  send(next(touching) and "",nil,bodySent and "")
   for index in pairs(fallback) do releaseGrip(index,wheels and wheels.wheels and wheels.wheels[index]) end
   covered,supports,supportAge = {},{},1
-  bodyTimer, parked = 0, false
-  touching, strength, untilSample, age = {}, {}, 0, timeout
+  tilted,supportCount=nil,0
+  bodyTimer, parked, lastSteering = 0, false, nil
+  touching, strength, untilSample, age, idleWheels = {}, {}, 0, timeout, false
+  if useTyres and wheels and wheels.wheels then tyres.start(wheels.wheels,v.data.nodes,nodeMass,mass) end
 end
 
 function M.setActive(enabled,acceptAllGround,nonPlayer)
@@ -340,11 +500,21 @@ function M.setActive(enabled,acceptAllGround,nonPlayer)
   acceptAllGround = acceptAllGround == true
   nonPlayer = nonPlayer == true
   if enabled == active and anyGround == acceptAllGround and remote==nonPlayer then return end
+  useTyres=false
   reset()
   active, anyGround, remote = enabled, acceptAllGround, nonPlayer
-  interval = remote and 1/15 or 1/30
   mass,footprint,spring,nodeMass,ids,propNodes = 0,0,nil,{},{},nil
+  shell=nil
   underside = active and findUnderside() or {}
+  if active and anyGround and not remote and mass>0 and wheels and wheels.wheels and next(wheels.wheels)
+    and enablePhysicsStepHook and obj.applyForceVector and obj.getNodeVelocityVector and obj.getDirectionVector then
+    if not tyres then
+      tyres=require('extensions/snowpack/tyres')
+      enablePhysicsStepHook()
+    end
+    useTyres=true
+    tyres.start(wheels.wheels,v.data.nodes,nodeMass,mass)
+  end
   snow,slippery = {},{}
   if active and particles and particles.getMaterialsParticlesTable then
     for id, mat in pairs(particles.getMaterialsParticlesTable()) do
@@ -356,8 +526,9 @@ function M.setActive(enabled,acceptAllGround,nonPlayer)
 end
 
 -- Only accept feedback for still-loaded wheels. Missing entries mean zero drag.
-function M.resistance(values,depths,mode)
+function M.resistance(values,depths,mode,beds)
   if not active or type(values) ~= "table" then return end
+  if useTyres then tyres.receive(beds,mode) end
   strength, age, covered, gripMode = {}, 0, {}, mode
   if type(depths)=="table" then
     for index,h in pairs(depths) do
@@ -365,7 +536,7 @@ function M.resistance(values,depths,mode)
     end
   end
   for index, value in pairs(values) do
-    if touching[index] and finite(value) and value > 0 then
+    if touching[index] and finite(value) and value > 0 and not (useTyres and beds and beds[index]) then
       strength[index] = min(1, value)
     end
   end
@@ -373,27 +544,28 @@ end
 
 -- Surface heights are from the last swept footprint. Compare them to the
 -- live pose, and expire them before a delayed response can lift a vehicle.
-function M.support(heights)
+function M.support(heights,section)
+  if useTyres then tyres.setPlough(section,mass) end
   if not active or not (mass>0 and obj.applyForceVectorTime and obj.getNodeVelocityVector) then return end
   supports,supportAge={},0
   if type(heights)~="table" then return end
   for cid,h in pairs(heights) do
-    local id=ids[cid]
+    local id
+    if tilted and finite(cid) and cid>=0 then id=shell.active[cid] else id=ids[cid] end
     if id and nodeMass[id] and finite(h) then supports[id]=h end
   end
 end
 
-local function supportForces(dt)
+local function supportForces(dt,origin,vel)
   local fresh=supportAge<timeout
   supportAge=supportAge+dt
-  if not fresh or not next(supports) or #underside==0 then return end
+  if not fresh or not next(supports) or supportCount==0 then return end
   -- Cover slow graphics ticks for broad, light props. Keep the original
   -- short impulse for chassis nodes and never extrapolate across a stall.
   local floating=spring and spring>0
   local duration=min(dt,floating and .125 or .055)
-  local z=obj:getPosition().z
-  local vel=obj:getVelocity()
-  local reference=mass/#underside
+  local z=(origin or obj:getPosition()).z
+  local reference=mass/supportCount
   local lift=spring and min(20,footprint*1700/mass) or 1.4
   for id,h in pairs(supports) do
     local point=obj:getNodePosition(id)
@@ -432,8 +604,7 @@ end
 
 -- A tyre alternates between its two tread edges. Project the contacting node
 -- into the centre plane to prevent side-to-side jitter on successive frames.
-local function patch(w)
-  local a, b = obj:getNodePosition(w.node1), obj:getNodePosition(w.node2)
+local function patch(w,virtual,a,b)
   local mid, axis = (a + b) * 0.5, (b - a):normalized()
   if abs(axis.z) > 0.94 or axis:squaredLength() < 0.9 then return end
   -- The axle midpoint and rim centre can differ on offset wheels.
@@ -446,9 +617,9 @@ local function patch(w)
     end
     if finite(def.wheelOffset) and def.wheelOffset~=0 then mid=mid+axis*def.wheelOffset end
   end
-  local radius = w.dynamicRadius or w.radius
+  local radius = virtual and w.radius or w.dynamicRadius or w.radius
   if not finite(radius) or radius <= 0 then return end
-  if w.lastTreadContactNode then
+  if not virtual and w.lastTreadContactNode then
     local offset = (obj:getNodePosition(w.lastTreadContactNode) - mid):projectToOriginPlane(axis)
     if offset.z < -0.3 * radius and offset:squaredLength() < 2.25 * radius * radius then
       return mid + offset
@@ -457,6 +628,17 @@ local function patch(w)
   -- At spawn or after a reset the engine may report load before the first
   -- collision node. Use the current compressed radius, without any lookahead.
   return mid + vec3(0, 0, -1):projectToOriginPlane(axis):normalized() * radius
+end
+
+function M.onPhysicsStep(dt)
+  if useTyres then tyres.step(dt) end
+end
+function M.tyreStatus()
+  return useTyres and tyres.status() or {}
+end
+
+local function sampling(index,w)
+  return loaded(w) or (useTyres and tyres.probe(index,w))
 end
 
 local function resist(w, fraction, dt, vehicleVelocity,depth)
@@ -480,6 +662,7 @@ local function resist(w, fraction, dt, vehicleVelocity,depth)
   obj:applyForceVectorTime(w.node2, force, duration)
 end
 
+local data,probes={},{}
 function M.updateGFX(dt)
   if not active then return end
   if not remote and not (playerInfo and playerInfo.firstPlayerSeated) then
@@ -487,53 +670,78 @@ function M.updateGFX(dt)
     return
   end
   if not finite(dt) or dt <= 0 then return end
-  sampleBody(dt)
-  supportForces(dt)
-  if not (wheels and wheels.wheels) then return end
-  age, untilSample = age + dt, untilSample - dt
-  local list = wheels.wheels
-  local changed = false
+  local vel=obj:getVelocity()
+  local stationary=still(vel)
+  local body,origin,dir=sampleBody(dt,vel,stationary,parked and not stationary)
+  parked=stationary
+  local list=wheels and wheels.wheels
+  if not list then
+    send(nil,origin,body)
+    supportForces(dt,origin,vel)
+    return
+  end
+  age=age+dt
+  local changed,idle=false,stationary
   for index in pairs(touching) do
-    if not loaded(list[index]) then
+    if not sampling(index,list[index]) then
       releaseGrip(index,list[index])
       touching[index], strength[index], changed = nil, nil, true
     end
   end
-  local velocity
-  if age < timeout and next(strength) then
-    local v = obj:getVelocity()
-    if v.x * v.x + v.y * v.y > 0.04 then velocity = v end
-  end
+  local moving=age<timeout and next(strength) and vel.x*vel.x+vel.y*vel.y>.04
   for index, w in pairs(list) do
-    if loaded(w) then
+    if sampling(index,w) then
       if not touching[index] then touching[index], changed = true, true end
-      grip(index,w,dt)
-      if velocity and strength[index] then resist(w, strength[index], dt, velocity,covered[index]) end
+      if loaded(w) then grip(index,w,dt) else releaseGrip(index,w) end
+      if moving and strength[index] then resist(w, strength[index], dt, vel,covered[index]) end
+      -- Wheelspin can continue even with a stationary chassis.
+      if idle and finite(w.wheelSpeed) and abs(w.wheelSpeed)>.05 then idle=false end
     end
   end
   -- Also send changes immediately, including an empty packet after takeoff.
-  if not changed and (untilSample > 0 or not next(touching)) then return end
-  untilSample = changed and interval or (untilSample % interval)
-  if untilSample < 1e-8 then untilSample = interval end
-  local origin, data = obj:getPosition(), {}
+  -- Keep the settled tyre bed fresh enough for the suspension solver.
+  local period=idle and (useTyres and 1/30 or .10) or remote and 1/15 or playerPeriod
+  local due
+  untilSample,due=schedule(untilSample,dt,period,changed or (idleWheels and not idle))
+  idleWheels=idle
+  if not due or not (changed or next(touching)) then
+    send(nil,origin,body)
+    supportForces(dt,origin,vel)
+    return
+  end
+  origin=origin or obj:getPosition()
+  if useTyres and not dir then dir=obj:getDirectionVector() end
+  local n,np=0,0
   for index in pairs(touching) do
     local w = list[index]
-    local pos = patch(w)
+    -- Both contact position and wheel heading use this exact hub pose.
+    local a,b=obj:getNodePosition(w.node1),obj:getNodePosition(w.node2)
+    local load,slip,radius,fx,fy,spin
+    if useTyres then load,slip,radius,fx,fy,spin=tyres.describe(index,w,a,b,dir) end
+    local raw=loaded(w)
+    local pos = (load or raw) and patch(w,load and not raw,a,b)
     if pos then
       pos = origin + pos
       if finite(pos.x) and finite(pos.y) and finite(pos.z) then
         local width = finite(w.tireWidth) and w.tireWidth > 0 and min(w.tireWidth, 1.5) or 0.2
-        local slip = finite(w.lastSlip) and abs(w.lastSlip) or 0
-        data[#data + 1] = string.format("%d,%.4f,%.4f,%.4f,%.3f,%.1f,%.2f",
-          index, pos.x, pos.y, pos.z, width, w.downForceRaw, slip)
+        if load then
+          np=np+1
+          probes[np]=string.format("[%d]={%.4f,%.5f,%.5f,%.3f}",index,radius,fx,fy,spin)
+        end
+        slip=slip or (finite(w.lastSlip) and abs(w.lastSlip) or 0)
+        n=n+1
+        data[n] = string.format("%d,%.4f,%.4f,%.4f,%.3f,%.1f,%.2f",
+          index, pos.x, pos.y, pos.z, width, load or w.downForceRaw, slip)
       end
     end
   end
-  send(table.concat(data, ","),origin)
+  if np>0 then n=n+1 data[n]="tyres={"..table.concat(probes,",",1,np).."}" end
+  send(table.concat(data,",",1,n),origin,body)
+  supportForces(dt,origin,vel)
 end
 
 M.onReset = reset
 M.onSetClusterPosRelRot = reset
 M.onPlayersChanged = reset
-M.onExtensionUnloaded = reset
+function M.onExtensionUnloaded() useTyres=false reset() end
 return M

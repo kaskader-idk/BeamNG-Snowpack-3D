@@ -263,6 +263,19 @@ local function chord(base,k,offset,i,n,x,y,dx,dy,h,step)
     if not h or abs(mid-h)>step*.86 then return mid end
   end
 end
+
+-- A sign top can fit below the slope threshold of a 3.2 m cell.
+-- Confirm matching pavement on opposite sides at a fixed world distance,
+-- even when the point belongs to two tiles. Leave wider ledges intact.
+local function belowTip(x,y,h,dx,dy)
+  local a=height(x-dx,y-dy,h-1.1,1.3)
+  if not a or h-a<.42 or h-a>2.4 then return end
+  local b=height(x+dx,y+dy,h-1.1,1.3)
+  if b and h-b>.42 and h-b<=2.4 and abs(a-b)<.32 then return (a+b)*.5 end
+end
+local function isolated(h,a,b)
+  return (a and h-a>.42 and (not b or h-b>.42)) or (not a and b and h-b>.42)
+end
 function M.repair(base,powder,cells,n,step,x0,y0,depth,dirt)
   local stride,misses=n+1,0
   for j=0,n do
@@ -274,7 +287,14 @@ function M.repair(base,powder,cells,n,step,x0,y0,depth,dirt)
       if not h then misses=misses+1 end
       local rim=(i==0 and base[k+2]) or (i==n and base[k-2])
       local edge=(j==0 and base[k+stride*2]) or (j==n and base[k-stride*2])
-      if not h or (rim and abs(rim-h)>step*1.35) or (edge and abs(edge-h)>step*1.35)
+      local tip
+      if step>.81 and h and (isolated(h,l,r) or isolated(h,s,u)) then
+        local x,y=x0+i*step,y0+j*step
+        tip=belowTip(x,y,h,.65,0) or belowTip(x,y,h,0,.65)
+      end
+      if tip then
+        changes[k]=tip
+      elseif not h or (rim and abs(rim-h)>step*1.35) or (edge and abs(edge-h)>step*1.35)
         or (l and abs(l-h)>step*0.68) or (r and abs(r-h)>step*0.68)
         or (s and abs(s-h)>step*0.68) or (u and abs(u-h)>step*0.68) then
         local x,y=x0+i*step,y0+j*step
@@ -413,14 +433,14 @@ function M.scatter(base,P,n,step,x0,y0,depth)
   end
 end
 
-function M.contact(x,y,tyreZ,maxDepth)
+function M.contact(x,y,tyreZ,maxDepth,penetration)
   local reach=maxDepth and max(.5,1.8*maxDepth+.09) or .5
   -- Start a little above a known contact. A high cast can hit an overhead deck.
   origin:set(x,y,tyreZ+.34)
   local distance=castRayStatic(origin,down,reach+.35)
   local z=distance and distance>=0 and distance<reach+.35 and tyreZ+.34-distance
   if not z then z=recover(tyreZ+.34,reach+.35) end
-  if not z or z-tyreZ>(maxDepth and .08 or .5) or tyreZ-z>reach then return end
+  if not z or z-tyreZ>(penetration or (maxDepth and .08 or .5)) or tyreZ-z>reach then return end
   local mask,dirt=cover(x,y,z)
   if mask>0 then return z,mask,dirt end
 end

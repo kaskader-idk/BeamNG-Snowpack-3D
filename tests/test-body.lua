@@ -114,14 +114,14 @@ local function tick(n)
   end
 end
 w.setActive(true); tick(60)
-assert(packets==15 and probes==30)
+assert(packets==60 and probes==120)
 assert(read(0,4)<-.45 and read(-.64,4)==0)
 assert(read(0,8)<-.45 and read(-.64,8)==0)
 assert(read(0,1.0)>-.65)
 vel=vec3(0,-12,0); pos=vec3(0,0,1.25)
 w.onReset()
 tick(60)
-assert(b.count()==15,"tall vehicle should not push")
+assert(b.count()==60,"tall vehicle should not push")
 vel=vec3(0,0,0)
 w.onReset()
 packets=0
@@ -134,7 +134,7 @@ w.setActive(false)
 playerInfo.firstPlayerSeated=true
 tick(60)
 assert(packets==5)
-note("Actual Lua vehicle sender / mocked nodes: wheels, disabled collisions, non-leading bin heights omitted. 15 Hz driving and 5 Hz parked. Air and AI clear.")
+note("Actual Lua vehicle sender / mocked nodes: wheels, disabled collisions, non-leading bin heights omitted. 60 Hz driving and 5 Hz parked. Air and AI clear.")
 reset()
 verify=false
 for id=20,800 do
@@ -145,6 +145,6 @@ w.setActive(true)
 local start=os.clock()
 tick(600)
 local elapsed=os.clock()-start
-assert(maxNodes==40 and probes<=6000)
+assert(maxNodes==40 and probes<=24000)
 note("Worst 40 collidable nodes: %d probes over 10s of simulated driving. %.2f ms/tick in pure Lua with mocked rays and no meshes.",probes,elapsed*1000/600)
 return table.concat(result,"\n")

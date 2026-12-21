@@ -76,7 +76,7 @@ assert(util.safeCall~=oldCallback)
 local ok,val=util.safeCall("collision reload",function(v) return 2*v end,7)
 assert(ok and val==14 and guardCalls==1)
 assert(util.safeCall("something else",function() end) and guardCalls==1)
-assert(status.active and status.depthCm==15 and status.reports>45 and status.presses>90)
+assert(status.active and status.depthCm==15 and status.reports==99 and status.presses==198)
 assert(forces[0]<0 and forces[3]<0 and forces[0]<forces[3])
 local dragFront=forces[0]+forces[1]
 local dragRear=forces[3]+forces[4]

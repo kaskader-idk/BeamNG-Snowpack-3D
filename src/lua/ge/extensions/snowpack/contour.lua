@@ -51,8 +51,54 @@ local function endpoint(a,b,step,upper)
     lip=not wall and (upper or not b.h or b.h<h)}
 end
 
-function M.sample(base,cells,n,step,x0,y0,upper,depths)
-  if step>.81 then return end
+-- Coarse grids can accept a metre-high wall as a driveable slope.
+-- Two horizontal hits at the same distance distinguish a vertical
+-- face from a grade. Reuse the measured edge for both sides of the cut.
+-- This only runs once per terrain sample, never on a rut upload.
+function M.walls(base,cells,n,step,x0,y0)
+  local hits
+  local stride=n+1
+  local function check(a,b,x,y,dx,dy)
+    local z,h=base[a],base[b]
+    if not z or not h or abs(z-h)<.45 or (step<=.81 and abs(z-h)>=step*1.12) then return end
+    if h<z then
+      x,y,dx,dy,z,a,b=x+dx*step,y+dy*step,-dx,-dy,h,b,a
+    end
+    dir:set(dx,dy,0)
+    from:set(x,y,z+.16)
+    local d=castRayStatic(from,dir,step)
+    if not d or d<=0 or d>=step then return end
+    from:set(x,y,z+.40)
+    local second=castRayStatic(from,dir,step)
+    if not second or second<=0 or second>=step or abs(d-second)>.06 then return end
+    hits=hits or {}
+    hits[a*4096+b]=min(.995,(d+.025)/step)
+    hits[b*4096+a]=min(.995,(step-d+.025)/step)
+  end
+  for j=0,n do
+    for i=0,n do
+      local k,x,y=j*stride+i+1,x0+i*step,y0+j*step
+      if i<n then check(k,k+1,x,y,1,0) end
+      if j<n then check(k,k+stride,x,y,0,1) end
+    end
+  end
+  if not hits then return end
+  -- A single hit (e.g. a pole) cannot divide a quad into two surfaces.
+  local split={}
+  for j=0,n-1 do
+    for i=0,n-1 do
+      local a,c=j*stride+i+1,j*n+i+1
+      local b,d=a+1,a+stride
+      local count=(hits[a*4096+b] and 1 or 0)+(hits[a*4096+d] and 1 or 0)
+        +(hits[b*4096+d+1] and 1 or 0)+(hits[d*4096+d+1] and 1 or 0)
+      if count>=2 then split[c]=true cells[c]=false end
+    end
+  end
+  if next(split) then return hits,split end
+end
+
+function M.sample(base,cells,n,step,x0,y0,upper,depths,walls,split)
+  if step>.81 and not walls then return end
   local points,cuts,patches={},{},{}
   local limits
   local function taper(a,b,edge)
@@ -85,13 +131,20 @@ function M.sample(base,cells,n,step,x0,y0,upper,depths)
   local function cut(a,b)
     local key=a.k*4096+b.k
     if not cuts[key] then
-      cuts[key]=endpoint(a,b,step,upper)
+      local reach=walls and walls[key]
+      if reach then
+        local x,y=a.x+(b.x-a.x)*reach,a.y+(b.y-a.y)*reach
+        local u,v=powder.uv(x,y)
+        cuts[key]={x=x,y=y,h=a.h,u=u,v=v,k=a.k,edge=true,wall=true,lip=a.h>b.h}
+      else
+        cuts[key]=endpoint(a,b,step,upper)
+      end
       if depths and (cuts[key].portal or cuts[key].lip) then taper(a,b,cuts[key]) end
     end
     return cuts[key]
   end
   local function linked(a,b)
-    return a.h and b.h and abs(a.h-b.h)<step*.91
+    return a.h and b.h and abs(a.h-b.h)<step*.91 and not (walls and walls[a.k*4096+b.k])
   end
   local function attached(k)
     local x,y=(k-1)%(n+1),math.floor((k-1)/(n+1))
@@ -103,7 +156,7 @@ function M.sample(base,cells,n,step,x0,y0,upper,depths)
   for y=0,n-1 do
     for x=0,n-1 do
       local c=y*n+x+1
-      if not cells[c] then
+      if not cells[c] and (step<=.81 or split[c]) then
         local k=y*(n+1)+x+1
         if base[k] or base[k+1] or base[k+n+1] or base[k+n+2] then
           q[1],q[2],q[3],q[4]=at(k),at(k+n+1),at(k+n+2),at(k+1)
