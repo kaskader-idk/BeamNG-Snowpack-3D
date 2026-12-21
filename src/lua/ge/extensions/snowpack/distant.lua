@@ -84,7 +84,11 @@ local function sample(t,n,pz)
   local misses,broken=surface.repair(base,powder,cells,n,step,t.x,t.y,depth,dirt)
   surface.scatter(base,powder,n,step,t.x,t.y,depth)
   if broken and step<=.81 then surface.soften(base,powder,n,step) end
-  t.contour=broken and contour.sample(base,cells,n,step,t.x,t.y,nil,powder)
+  local walls,split
+  if step>.41 and hi-lo>=.45 then
+    walls,split=contour.walls(base,cells,n,step,t.x,t.y)
+  end
+  t.contour=(broken or walls) and contour.sample(base,cells,n,step,t.x,t.y,nil,powder,walls,split)
   t.eaves=contour.roof(roof,n,step,t.x,t.y,edges.prune)
   t.shiftX,t.shiftY=nil,nil
   if broken and not t.contour then t.shiftX,t.shiftY=edges.round(base,powder,cells,n,step,t.x,t.y) end
@@ -163,7 +167,7 @@ local function render(t)
     end
   end
   for i=#faces,nf+1,-1 do faces[i]=nil end
-  if nf==0 and not t.roof then stage(t,nil) return end
+  if nf==0 and not t.roof and not t.contour then stage(t,nil) return end
   edges.finish(s,n,step,t.dirt,t.roof,depth)
   local data=contour.finish(s,t,n,depth,false,tracksHere)
   stage(t,data[1][1] and data or nil)
