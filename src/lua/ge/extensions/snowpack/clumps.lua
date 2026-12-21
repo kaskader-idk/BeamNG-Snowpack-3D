@@ -334,7 +334,7 @@ local function panels(vd)
               skin=kind=='nose' and .072 or kind=='hood' and .043 or kind=='grille' and .034 or .026}
             sets[kind]=set
           end
-          set[#set+1]={a=p,b=q,c=r,area=area,n=n}
+          set[#set+1]={a=p,b=q,c=r,area=area,n=n,source=tri}
           set.area=set.area+area
           set.normal=set.normal+n*area
           set.bottom=min(set.bottom,p.z,q.z,r.z)
@@ -369,7 +369,74 @@ local function panels(vd)
   return sets
 end
 
+-- One continuous cap per panel. Adjacent JBeam triangles share their
+-- edge samples, including midpoints. Lower only the perimeter into the
+-- paint. The existing panel transform exposes the ridges before the valleys.
+local function blanket(set)
+  local p,points,ids,edges,tris=part(),{},{},{},{}
+  local function point(v)
+    points[#points+1]={v=v,n=vec3()}
+    return #points
+  end
+  local function corner(id,v)
+    ids[id]=ids[id] or point(v)
+    return ids[id]
+  end
+  local function midpoint(i,j)
+    if i>j then i,j=j,i end
+    local row=edges[i] or {}
+    edges[i]=row
+    if not row[j] then row[j]=point((points[i].v+points[j].v)*.5) end
+    return row[j]
+  end
+  local border={}
+  local function side(i,j)
+    if i>j then i,j=j,i end
+    local row=border[i] or {}
+    border[i]=row
+    row[j]=(row[j] or 0)+1
+  end
+  local function split(i,j,k,n,depth)
+    if depth>0 then
+      local a,b,c=midpoint(i,j),midpoint(j,k),midpoint(k,i)
+      split(i,a,c,n,depth-1)
+      split(a,j,b,n,depth-1)
+      split(c,b,k,n,depth-1)
+      split(a,b,c,n,depth-1)
+      return
+    end
+    side(i,j) side(j,k) side(k,i)
+    points[i].n=points[i].n+n
+    points[j].n=points[j].n+n
+    points[k].n=points[k].n+n
+    tris[#tris+1]={i,j,k}
+  end
+  -- Same subdivision level throughout a panel avoids T junctions.
+  local depth,budget=0,#set
+  while depth<4 and budget*4<=1024 do
+    depth,budget=depth+1,budget*4
+  end
+  for _,t in ipairs(set) do
+    local s=t.source
+    split(corner(s.id1,t.a),corner(s.id2,t.b),corner(s.id3,t.c),t.n,depth)
+  end
+  for i,row in pairs(border) do
+    for j,count in pairs(row) do
+      if count==1 then points[i].rim,points[j].rim=true,true end
+    end
+  end
+  for _,q in ipairs(points) do
+    local x,y=q.v.x,q.v.y
+    local drift=.12*sin(17*x+13*y)+.10*cos(26*y-8*x)+.07*sin(39*x-32*y)
+    local height=q.rim and -.65 or .79+drift
+    vertex(p,q.v-set.base+set.axis*(height*set.skin),q.n:normalized())
+  end
+  for _,t in ipairs(tris) do face(p,t[1],t[2],t[3]) end
+  return upload(p)
+end
+
 local function buildPanel(set)
+  if set.kind=='roof' or set.kind=='hood' then return blanket(set) end
   local p,qty=part(),0
   local glass,nose=set.kind=='glass',set.kind=='nose'
   local grille=set.kind=='grille'

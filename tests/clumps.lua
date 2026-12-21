@@ -276,8 +276,8 @@ vd.nodes[43].pos.y,vd.nodes[44].pos.y,vd.nodes[45].pos.y=-1.81,-1.81,-1.81
 prime()
 assert(coat(40)>initial+.01,'windscreen did not drain to hood')
 m.reset()
--- A large first triangle used to consume the entire 26-patch bonnet budget.
--- Two equal halves should receive equal shares, even when listed in order.
+-- Two equal halves share a raised centre seam. Only the outer edges
+-- taper below the panel. No second upload as the cover thickens.
 panelNode(50,0,-2.25,.65) panelNode(51,0,-.55,.65)
 panelNode(52,-1.35,-1.3,.65) panelNode(53,1.35,-1.3,.65)
 vd.triangles={
@@ -285,12 +285,24 @@ vd.triangles={
   {id1=50,id2=51,id3=53,group='mock_hood'}
 }
 prime()
-assert(#meshes==1 and #meshes[1].vertices==26*21,'bonnet budget changed')
-local left=0
-for i=1,#meshes[1].vertices,21 do
-  if meshes[1].vertices[i].x<0 then left=left+1 end
+assert(#meshes==1 and #meshes[1].vertices<=26*21,'bonnet vertex budget')
+local left,right,seam=0,0,0
+for _,pt in ipairs(meshes[1].vertices) do
+  if pt.x<0 then left=left+1
+  elseif pt.x>0 then right=right+1
+  elseif pt.y>.001 and pt.y<1.699 then
+    seam=seam+1
+    assert(pt.z>0,'valley between adjacent triangles')
+  else assert(pt.z<0,'floating perimeter') end
 end
-assert(left==13,'uneven bonnet coverage: '..left..' of 26 on left')
+assert(left==right and left>0 and seam==15,'uneven or duplicated bonnet seam')
+local uploads,level=builds,meshes[1].pos.z
+cfg.snowfall=true
+tick(9,.1)
+assert(meshes[1].pos.z>level and builds==uploads,'growth rebuilt the panel')
+level=meshes[1].pos.z
+tick(10,0)
+assert(meshes[1].pos.z==level,'growth while paused')
 m.reset()
 speed=10
 cfg.tyreSnow=true

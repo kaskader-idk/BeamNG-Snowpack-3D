@@ -81,7 +81,17 @@ assert(builds==2 and initial>0 and status.grille.amount>.08)
 assert(status.roof.amount>status.grille.amount,'orientation ignored')
 for i=1,30 do tick(.1,0) end
 near(total(),initial)
+-- #15: a roof grows to capacity in open sky without a wheel report.
+-- Neither a game pause nor a dry interval should change its fill level.
+for i=1,60 do tick(0,1) end
+near(snow.status().roof.amount,status.roof.amount)
+for i=1,1200 do tick(.1,.7) end
+near(snow.status().roof.amount,1)
+assert(builds==2,'parked car rebuilt its meshes')
 snow.reset()
+-- Start a separate volume balance, excluding snow shed by the grille
+-- during the two-minute precipitation test.
+landed,n=0,0
 -- The support margin above a surface, an elevated blade and a reverse
 -- pass must not supply powder to the grille.
 local p={4,3,6.3,90.45,fx=0,fy=-1,vx=0,vy=-8}
