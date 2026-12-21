@@ -8,7 +8,7 @@ local from,dir=vec3(),vec3()
 
 -- Find the last piece of deck under this edge. A horizontal return takes
 -- priority at a wall, where the deck may continue right through the wall.
-local function endpoint(a,b,step,upper)
+local function endpoint(a,b,step,upper,wallOnly)
   local dx,dy=b.x-a.x,b.y-a.y
   local h=a.h
   local reach=0
@@ -22,6 +22,7 @@ local function endpoint(a,b,step,upper)
       wall=true
     end
   end
+  if wallOnly and not wall then return end
   local z=h
   if not wall then
     local low,high=0,1
@@ -58,19 +59,34 @@ end
 function M.walls(base,cells,n,step,x0,y0)
   local hits
   local stride=n+1
-  local function check(a,b,x,y,dx,dy)
-    local z,h=base[a],base[b]
-    if not z or not h or abs(z-h)<.45 or (step<=.81 and abs(z-h)>=step*1.12) then return end
-    if h<z then
-      x,y,dx,dy,z,a,b=x+dx*step,y+dy*step,-dx,-dy,h,b,a
-    end
+  local function face(x,y,z,dx,dy)
     dir:set(dx,dy,0)
     from:set(x,y,z+.16)
     local d=castRayStatic(from,dir,step)
     if not d or d<=0 or d>=step then return end
     from:set(x,y,z+.40)
     local second=castRayStatic(from,dir,step)
-    if not second or second<=0 or second>=step or abs(d-second)>.06 then return end
+    if second and second>0 and second<step and abs(d-second)<=.06 then return d end
+  end
+  local function check(a,b,x,y,dx,dy)
+    local z,h=base[a],base[b]
+    if not z or not h or abs(z-h)<.45 or (step<=.81 and abs(z-h)>=step*1.12) then return end
+    if h<z then
+      x,y,dx,dy,z,h,a,b=x+dx*step,y+dy*step,-dx,-dy,h,z,b,a
+    end
+    -- At a bridge approach the outer bank may slope below a railing.
+    -- A ray from below misses it, so also check from the deck side.
+    local d=face(x,y,z,dx,dy)
+    if not d and step<=.81 then
+      local rail=face(x+dx*step,y+dy*step,h+.11,-dx,-dy)
+      if rail then
+        d=step-rail
+        hits=hits or {}
+        hits.rails=hits.rails or {}
+        hits.rails[b*4096+a],hits.rails[a*4096+b]=true,true
+      end
+    end
+    if not d then return end
     hits=hits or {}
     hits[a*4096+b]=min(.995,(d+.025)/step)
     hits[b*4096+a]=min(.995,(step-d+.025)/step)
@@ -85,12 +101,21 @@ function M.walls(base,cells,n,step,x0,y0)
   if not hits then return end
   -- A single hit (e.g. a pole) cannot divide a quad into two surfaces.
   local split={}
+  local function steep(a,b)
+    return not hits[a*4096+b] and abs(base[a]-base[b])>=step*.91
+  end
   for j=0,n-1 do
     for i=0,n-1 do
       local a,c=j*stride+i+1,j*n+i+1
       local b,d=a+1,a+stride
       local count=(hits[a*4096+b] and 1 or 0)+(hits[a*4096+d] and 1 or 0)
         +(hits[b*4096+d+1] and 1 or 0)+(hits[d*4096+d+1] and 1 or 0)
+      local rails=hits.rails
+      if count==1 and rails and cells[c] and (rails[a*4096+b] or rails[a*4096+d]
+          or rails[b*4096+d+1] or rails[d*4096+d+1]) then
+        -- The other edge can already exceed the contour link limit.
+        if steep(a,b) or steep(a,d) or steep(b,d+1) or steep(d,d+1) then count=2 end
+      end
       if count>=2 then split[c]=true cells[c]=false end
     end
   end
@@ -128,16 +153,18 @@ function M.sample(base,cells,n,step,x0,y0,upper,depths,walls,split)
     end
     return points[k]
   end
-  local function cut(a,b)
+  local function cut(a,b,wallOnly)
     local key=a.k*4096+b.k
     if not cuts[key] then
       local reach=walls and walls[key]
       if reach then
         local x,y=a.x+(b.x-a.x)*reach,a.y+(b.y-a.y)*reach
         local u,v=powder.uv(x,y)
-        cuts[key]={x=x,y=y,h=a.h,u=u,v=v,k=a.k,edge=true,wall=true,lip=a.h>b.h}
+        local lip=a.h>b.h and not (walls.rails and walls.rails[key])
+        cuts[key]={x=x,y=y,h=a.h,u=u,v=v,k=a.k,edge=true,wall=true,lip=lip}
       else
-        cuts[key]=endpoint(a,b,step,upper)
+        cuts[key]=endpoint(a,b,step,upper,wallOnly)
+        if not cuts[key] then return end
       end
       if depths and (cuts[key].portal or cuts[key].lip) then taper(a,b,cuts[key]) end
     end
@@ -187,6 +214,18 @@ function M.sample(base,cells,n,step,x0,y0,upper,depths,walls,split)
                 for r=i,j do poly[#poly+1]=q[(r-1)%4+1] end
                 poly[#poly+1]=cut(b,q[j%4+1])
                 patches[#patches+1]=poly
+              elseif active and j==i+3 and not upper then
+                -- A diagonal rail can leave only one steep grid edge.
+                -- Walking the other three edges returns to the start.
+                -- Retain the deck corner if both rays meet the rail,
+                -- without filling the whole cell over the embankment.
+                local k=a.h>prev.h and i or (i+2)%4+1
+                local v=q[k]
+                local left=cut(v,q[(k+2)%4+1],true)
+                if left and left.wall then
+                  local right=cut(v,q[k%4+1],true)
+                  if right and right.wall then patches[#patches+1]={left,v,right,cell=c} end
+                end
               end
             end
           end

@@ -221,8 +221,9 @@ end
 local changes={}
 -- One side of a bridge rail drops to the river. A two-sided interpolation
 -- will fail there. Test for real deck immediately below the rail instead.
--- Limit the extra ray to a raised edge near a lower, matching pavement.
-local function underRail(x,y,h,l,r,s,u,step)
+-- Limit the extra checks to a raised edge near lower pavement.
+local acrossRail=vec3()
+local function underRail(x,y,h,l,r,s,u,step,interpolated)
   local lo=min(l or math.huge,r or math.huge,s or math.huge,u or math.huge)
   if h-lo<.65*step then return end
   local deck=-math.huge
@@ -232,10 +233,44 @@ local function underRail(x,y,h,l,r,s,u,step)
   if s and h-s>gap then deck=max(deck,s) end
   if u and h-u>gap then deck=max(deck,u) end
   if h-deck>1.65 or wet(x,y,deck) then return end
-  local tol=min(.23,.05+step*.23)
-  local z=height(x,y,deck,tol)
-  if z and abs(z-deck)<tol then return z end
+  -- The rail can sit on a raised kerb even when the nearest neighbour
+  -- is in the gutter. Do not widen the search towards the river.
+  local z=height(x,y,deck,.23)
+  if z and (z-deck>=.23 or deck-z>=min(.23,.05+step*.23)) then z=nil end
+  if not (z or interpolated) then return end
+  -- Solid barriers may not expose any deck directly underneath.
+  -- Locate the face from the road, then sample just inside it.
+  if not z or z<deck+.04 then
+    local dx=deck==l and 1 or deck==r and -1 or 0
+    local dy=dx==0 and (deck==s and 1 or -1) or 0
+    acrossRail:set(dx,dy,0)
+    origin:set(x-dx*step,y-dy*step,deck+.30)
+    local d=castRayStatic(origin,acrossRail,step)
+    if d and d>0 and d<step then
+      local back=step-max(0,d-.035)
+      local kerb=height(x-dx*back,y-dy*back,deck,.24)
+      if kerb and kerb>=deck-.06 and kerb<deck+.24 and (not z or kerb>z) then return kerb end
+    end
+  end
+  return z
 end
+
+-- After a level change a ray can pass through the approach road and
+-- hit a girder just below it. Only lift a suspect low sample when both
+-- height sources and a neighbour support the same strip of pavement.
+local function approach(x,y,z,l,r,s,u,step)
+  if not (terrain and terrain.getHeight and be and be.getSurfaceHeightBelow) then return end
+  local top=z+min(.65,step)
+  origin:set(x,y,top)
+  local ground=terrain:getHeight(origin)
+  if not ground or ground<=z+.04 or ground>top or wet(x,y,ground) then return end
+  local tol=step*.32
+  if not ((l and abs(l-ground)<tol) or (r and abs(r-ground)<tol)
+    or (s and abs(s-ground)<tol) or (u and abs(u-ground)<tol)) then return end
+  local scene=be:getSurfaceHeightBelow(origin)
+  if scene and abs(scene-ground)<.03 then return scene end
+end
+
 -- Try a longer chord for a two- or three-sample stem or gap. The rim
 -- needs to match on both sides. Don't project over an open ledge.
 local function chord(base,k,offset,i,n,x,y,dx,dy,h,step)
@@ -298,17 +333,26 @@ function M.repair(base,powder,cells,n,step,x0,y0,depth,dirt)
         or (l and abs(l-h)>step*0.68) or (r and abs(r-h)>step*0.68)
         or (s and abs(s-h)>step*0.68) or (u and abs(u-h)>step*0.68) then
         local x,y=x0+i*step,y0+j*step
+        -- Prefer the actual deck to a chord between road and lower
+        -- embankment. The latter can put the snow under the kerb.
         local a=across(x,y,step,0,l,r,i==0,i==n,h,step)
         local b=across(x,y,0,step,s,u,j==0,j==n,h,step)
         if not a and not b and step<=.81 then
           a=chord(base,k,1,i,n,x,y,step,0,h,step)
           b=chord(base,k,stride,j,n,x,y,0,step,h,step)
-          if h and not a and not b then a=underRail(x,y,h,l,r,s,u,step) end
         end
-        if a and b then
+        local deck=step<=.81 and h and underRail(x,y,h,l,r,s,u,step,a or b)
+        if deck then changes[k]=deck
+        elseif a and b then
           if abs(a-b)<step*0.5 then changes[k]=(a+b)*0.5 end
         elseif a or b then
           changes[k]=a or b
+        end
+        if h and not deck and step<=.81 then
+          local z=changes[k] or h
+          if max(l or z,r or z,s or z,u or z)-z>step*.55 then
+            changes[k]=approach(x,y,z,l,r,s,u,step) or changes[k]
+          end
         end
       end
     end

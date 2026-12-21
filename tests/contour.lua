@@ -145,6 +145,100 @@ for _,size in ipairs({.4,.8}) do
   assert(misses==0 and hits>120000,misses..' gaps, up to '..worst..' metres in from rail at '..step..' m')
   covered=covered+hits
 end
+-- #8: at a bridge approach the outer bank is close enough to be
+-- interpolated with the road. XY coverage alone cannot tell whether
+-- the snow has been buried under the raised kerb.
+local approaches=0
+for _,size in ipairs({.4,.8}) do
+  step,n=size,8
+  for _,normal in ipairs({{1,0},{-1,0},{0,1},{0,-1}}) do
+    railX,railY,railD=normal[1],normal[2],-.085
+    for _,solid in ipairs({true,false}) do
+      floor=function(x,y)
+        local u=x*railX+y*railY-railD
+        if u<-.19 then return 0 end
+        if u<0 then return .16 end
+        if u<.27 then return .75 end
+        return -.29
+      end
+      roof=solid and function(x,y)
+        local u=x*railX+y*railY-railD
+        if u>=0 and u<.27 then return .16 end
+      end
+      local _,_,valid,h=sample(-4*step,-4*step)
+      local insideCell=37-(railX==1 and 1 or 0)-(railY==1 and 8 or 0)
+      assert(valid[insideCell] and h[41]>.15 and h[41]<.17,'buried kerb at '..step..' m: '..h[41])
+      local inset=.03
+      local w=(inset-railD)/step
+      local snow=h[41]*(1-w)+h[41-railX-railY*9]*w+.21
+      assert(snow>.16 and snow<.4,'snow above kerb')
+      approaches=approaches+1
+    end
+  end
+end
+-- East Coast after changing maps. Some rays hit a girder under the
+-- terrain, others hit the parapet and interpolate to the low bank.
+do
+  local function rebuild(sceneOffset,terrainOffset,isolated)
+    local function grade(pt)
+      if pt.y~=0 or pt.x<-.81 or pt.x>.01 then return -1e6 end
+      return (pt.x<0 and 26.706 or 26.673)+terrainOffset
+    end
+    core_terrain={getTerrain=function() return {getHeight=function(_,pt) return grade(pt) end} end}
+    be={getSurfaceHeightBelow=function(_,pt) return grade(pt)+sceneOffset end}
+    surface.prepare(5)
+    local h,depth,cells={},{},{}
+    for k=1,25 do h[k],depth[k]=26.66,.21 end
+    h[7],h[8],h[17],h[18]=26.773,26.748,26.600,26.662
+    h[12],h[13],h[14],h[15]=26.304,26.930,26.496,25.955
+    if isolated then h[7],h[13]=26.6,27.75 end
+    railX,roof=nil,nil
+    floor=function() return 22 end
+    surface.repair(h,depth,cells,4,.8,-1.6,-1.6,.21)
+    return h[12],h[13]
+  end
+  local road,edge=rebuild(0,0)
+  assert(road==26.706 and edge==26.673,'buried approach after level change')
+  assert(rebuild(-.4,0)==26.304,'terrain without a matching scene surface')
+  assert(rebuild(0,3)==26.304,'raised the lane through a bridge')
+  local isolated=rebuild(0,.23,true)
+  assert(isolated==26.304,'unsupported terrain bump '..isolated)
+  core_terrain,be=nil,nil
+  surface.prepare(5)
+end
+-- A diagonal parapet crosses a sloping approach. The high corner (0,0)
+-- is connected to its low neighbour via three individually gentle edges.
+-- Trace both walls from the deck, never span the outside bank.
+do
+  local h,depth,cells={},{},{}
+  for i=1,25 do h[i],depth[i]=0,.21 end
+  for i=1,16 do cells[i]=true end
+  h[8],h[9],h[14],h[19]=.268,-.166,-.741,.154
+  cells[7]=false
+  railX,railY,railD=.83,-.55,.15*.83
+  floor=function() return 0 end
+  roof=nil
+  local hits,split=contour.walls(h,cells,4,.8,-1.6,-1.6)
+  assert(split and split[11] and not cells[11],'approach slopes through the railing')
+  local polys=contour.sample(h,cells,4,.8,-1.6,-1.6,nil,depth,hits,split)
+  local corner,deck=false,false
+  for _,poly in ipairs(polys) do
+    if poly.cell==7 and inside(poly,.04,-.04) then
+      assert(#poly==3 and not inside(poly,.6,-.6),'filled beyond the parapet')
+      corner=true
+    end
+    if poly.cell==11 and inside(poly,.1,.04) then
+      for _,v in ipairs(poly) do
+        assert(v.h>=0,'joined deck to the bank')
+        if v.edge and v.k==13 and v.wall and not v.lip then deck=true end
+      end
+    end
+  end
+  assert(corner and deck,'gap at the end of the rail')
+  local before=rays
+  assert(contour.part(p,polys,4,depth,1))
+  assert(contour.part(p,polys,4,depth,.7) and rays==before,'repeated rail casts')
+end
 -- Adjacent tiles must agree on every exterior vertex after smoothing.
 local height,depth={},{}
 for i=1,25 do height[i],depth[i]=0,.2 end
@@ -154,4 +248,4 @@ assert(depth[13]<.2)
 for i=1,25 do
   if i<=5 or i>20 or i%5==1 or i%5==0 then assert(depth[i]==.2) end
 end
-return 'PASS '..cuts..' projected edges; masked tiles, wall, overpass, cabin, stable topology; '..covered..' deck samples covered'
+return 'PASS '..cuts..' projected edges; masked tiles, wall, overpass, cabin, stable topology; '..covered..' deck samples covered; '..approaches..' raised kerbs'
