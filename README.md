@@ -15,6 +15,7 @@ Verformbare Schneedecke für **BeamNG.drive 0.41**. Diese Erweiterung setzt **Sn
 | --- | --- |
 | Snow depth (3D) | Mittlere Ausgangshöhe von 0 bis 100 cm. 0 schaltet die 3D-Schicht ab. Bis zur ersten manuellen Wahl folgt sie der Grundmod. |
 | Pre-ploughed roads | Erzeugt auf erkannten Straßen ein Räumprofil. Die Straßenbreite ergibt sich aus dem Navigationsnetz. Auf Karten ohne passendes Netz kann die Straße ungeräumt bleiben. |
+| Snow poles | Setzt bei aktiver 3D-Schneedecke schwarz-gelbe Schneestangen an den Straßenrand. Standardmäßig eingeschaltet, unabhängig von „Pre-ploughed roads“. |
 | AI tracks (3D) | Fahrzeuge in der Nähe können Schnee verdrängen. Anfangs gilt der Wert von „AI vehicles“. Danach wird die 3D-Auswahl separat gespeichert. |
 | Snow accumulation | Neuschnee erhöht die mittlere Schicht während der Fahrt bis 200 cm. Pausieren, Abschalten oder „Snowfall → None“ stoppt den Zuwachs. |
 | At full snowfall | 1–60 cm pro Minute simulierter Zeit bei maximaler Intensität. Leichter Schneefall bremst den Zuwachs. |
@@ -24,6 +25,12 @@ Verformbare Schneedecke für **BeamNG.drive 0.41**. Diese Erweiterung setzt **Sn
 Die Erweiterung speichert die eigenen Optionen in `settings/snowpack3D.json` im BeamNG-Benutzerordner. Die aktuelle Neuschneehöhe und die Spuren gelten für die laufende Fahrt. Ein Wechsel der Grundhöhe, des Straßenprofils oder der Karte beginnt mit einem frischen Feld. Das laufende Wachstum erhält die Spuren. Lokale Verwehungen und aufgeschobene Wälle können die mittlere Höhe übersteigen.
 
 ## Was simuliert wird
+
+### Schneestangen außerorts (#26)
+
+Auf Landstraßen steht ungefähr alle 25 m eine Stange, abwechselnd links und rechts. Damit liegen auf derselben Seite etwa 50 m zwischen den Stangen. Die Mod folgt dem Straßenverlauf über Kartensegmente hinweg. Auf geteilten Straßen sucht sie die beiden äußeren Ränder. An Abzweigungen, in Tunneln und an ungeeigneten Böschungen können größere Lücken entstehen.
+
+Die Mod nutzt die Ortsgrenzen der Karte und die Dichte der Kreuzungen. Unvollständige Kartendaten können zu einzelnen Stangen im Ort oder fehlenden Stangen auf dem Land führen. Ohne Navigationsnetz bleiben die Stangen aus. Die 2,10 m hohen Stangen sind rein optisch. Die Mod lädt sie in Gruppen um die Kamera. Mit `dump(snowpackLayer.status().poles)` lassen sich die geplanten Positionen und die Zahl der geladenen Stangen und Gruppen prüfen.
 
 ### Aktualisierung bei der Fahrt (#18)
 
@@ -103,7 +110,7 @@ PowerShell 7 im Projektordner verwenden. Der Build benötigt keine Spielinstalla
 ./tools/Test.ps1 -Game 'D:/SteamLibrary/steamapps/common/BeamNG.drive'
 ```
 
-Die Tests verwenden LuaJIT und für den Menütest Node.js. Die Pfade können über `-LuaJit`, alternativ `-LuaLibrary` für eine lokale LuaJIT-DLL, und `-Node` gesetzt werden. Der vollständige Lauf liest die Vektorbibliothek und das serienmäßige MD-Series-Schild aus der lokalen Installation. Er startet das Spiel nicht. Die 14 eigenständigen Lua-Tests funktionieren ohne Spieldaten. Alternativ sucht `sh tools/lua5.1-test.sh` nach LuaJIT oder Lua 5.1. Mit gesetztem `BEAMNG_HOME` führt es auch die Tests mit der Vektorbibliothek aus. Die konkrete Seriengeometrie des Pflugs und das Menü prüft der PowerShell-Lauf.
+Die Tests verwenden LuaJIT und für den Menütest Node.js. Die Pfade können über `-LuaJit`, alternativ `-LuaLibrary` für eine lokale LuaJIT-DLL, und `-Node` gesetzt werden. Der vollständige Lauf liest die Vektorbibliothek und das serienmäßige MD-Series-Schild aus der lokalen Installation. Er startet das Spiel nicht. Die 16 eigenständigen Lua-Tests funktionieren ohne Spieldaten. Alternativ sucht `sh tools/lua5.1-test.sh` nach LuaJIT oder Lua 5.1. Mit gesetztem `BEAMNG_HOME` führt es auch die Tests mit der Vektorbibliothek aus. Die konkrete Seriengeometrie des Pflugs und das Menü prüft der PowerShell-Lauf.
 
 ## Entwicklung
 

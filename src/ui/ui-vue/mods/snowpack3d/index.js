@@ -92,6 +92,7 @@ function attach(anchor, name, api) {
   let editing = false
   let revision = 0
   control("ploughed", "Pre-ploughed roads", "Compressed wheel paths and snow banks along mapped roads")
+  control("poles", "Snow poles", "Black and yellow poles mark alternating sides of rural roads.")
   control("ai", "AI tracks (3D)", "Nearby vehicles can push snow. Turn off to reduce CPU usage.")
   control("growth", "Snow accumulation", "Fall intensity controls growth up to 2 m. Stops when snowfall stops.")
   control("rate", "At full snowfall", "Maximum growth per minute of simulation time", true)
@@ -116,7 +117,7 @@ function attach(anchor, name, api) {
       slider.value = String(cm)
       display()
       if (typeof result === "number") return
-      for (const key of ["ploughed", "ai", "growth"]) {
+      for (const key of ["ploughed", "poles", "ai", "growth"]) {
         fields[key].update(result[key] === true)
       }
       const rate = fields.rate

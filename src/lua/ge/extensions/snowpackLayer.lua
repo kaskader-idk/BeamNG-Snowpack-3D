@@ -2,6 +2,7 @@
 -- No replacements for game files, ground models or the original mod.
 local M = {}
 local roads = require('snowpack/roads')
+local poles = require('snowpack/poles')
 local traffic = require('snowpack/traffic')
 local clumps = require('snowpack/clumps')
 local powder = require('snowpack/powder')
@@ -18,7 +19,8 @@ local startWheels = 'extensions.load("snowpackWheels") if snowpackWheels then sn
 local stopWheels = 'if snowpackWheels then snowpackWheels.setActive(false) end'
 local active, suspended, failed = false, false, false
 local interval, lifetime, targetCm, drag = 0, 600, nil, 1
-local options={ploughed=false, growth=false, rate=5}
+local options={ploughed=false, poles=true, growth=false, rate=5}
+local poleError=false
 local weather, ai, grip = {}, false, 'easy'
 local accumulated,initial,trafficReports=0,0,0
 local function resetGrowth() accumulated=0 end
@@ -69,6 +71,8 @@ local function stop(full)
   detach()
   release()
   roads.reset()
+  poles.reset(full)
+  poleError=false
   field.reset()
   mesh.reset(full)
 end
@@ -84,11 +88,14 @@ local function attach()
   local original = assert(helpers.safeCall, 'missing collision callback')
   local function protectedCall(label, fn, ...)
     if label == 'collision reload' and active and guard == protectedCall then
-      local ok, err = pcall(function() mesh.beforeCollision() clumps.beforeCollision() end)
+      local ok, err = pcall(function() mesh.beforeCollision() clumps.beforeCollision() poles.hide(true) end)
       if not ok then fault(err) end
       local result,detail=original(label,fn,...)
-      if ok and mesh.afterCollision then
-        local restored,msg=pcall(mesh.afterCollision)
+      if ok then
+        local restored,msg=pcall(function()
+          if mesh.afterCollision then mesh.afterCollision() end
+          poles.hide(false)
+        end)
         if not restored then fault(msg) end
       end
       return result,detail
@@ -344,6 +351,14 @@ local function tick(dt, sim)
   if wheels and wheels[1]==id then contacts(id,wheels[2],wheels[3]) end
   traffic.update(dt or 0,vid,p,ai)
   mesh.update(p.x,p.y,p.z,dirty,dt,sim,prev,simClock,lastReport)
+  if options.poles and viewRange>0 and not poleError then
+    local ok,err=pcall(poles.update,p,viewRange)
+    if not ok then
+      poleError=true
+      poles.reset(false)
+      log('E','snowpackLayer','Snow poles disabled: '..tostring(err))
+    end
+  end
   local snowfall=weather.snowfall and min(1,max(0,tonumber(weather.intensity) or .45)) or 0
   clumps.update(v,sim,land,snowfall)
 end
@@ -362,7 +377,7 @@ function M.status()
   if clumps.inventory then attached,airborne=clumps.inventory() end
   local _,_,_,front=body.balance(vid)
   return {frontVolume=front or 0,ploughArea=ploughArea,flowBlocks=blocks,flowVolume=flow,attached=attached,airborne=airborne,active=active, traffic=traffic.count(), trafficReports=trafficReports, coreReady=core, triangles=tris, meshes=count, builds=builds, reports=reports, presses=presses,
-    canopy=require('snowpack/trees').status(),panels=clumps.status and clumps.status(),
+    poles=poles.status(),canopy=require('snowpack/trees').status(),panels=clumps.status and clumps.status(),
     range=viewRange, clumps=clumps.count(), bodyPresses=body.count(), bodyReports=bodyReports, distant=farCount or 0, queued=queued or 0, trails=trailCount or 0,
     tyreVolume={cut=tyreCut,banks=tyreBanks,packed=tyreCut-tyreBanks-tyreCarry,carried=tyreCarry,thrown=tyreThrown},
     lastDrag=lastDrag, tiles=field.count(), depthCm=active and depth*100 or 0, failed=failed}
@@ -386,6 +401,7 @@ function M.setRange(metres)
   local r=metres<=0 and 0 or min(260,max(65,metres))
   if r==viewRange then return end
   viewRange=r
+  if r==0 then poles.reset(false) end
   if active then mesh.start(depth,roadStage,viewRange) end
 end
 function M.setDepth(cm)
@@ -402,17 +418,20 @@ function M.getSnowDepth()
   return math.floor(automaticDepth(level>=0.23 and level or 1)+0.5)
 end
 local function save()
-  jsonWriteFile(configPath,{depthCm=targetCm,ai=options.ai,ploughed=options.ploughed,
+  jsonWriteFile(configPath,{depthCm=targetCm,ai=options.ai,ploughed=options.ploughed,poles=options.poles,
     growth=options.growth,rate=options.rate},true)
 end
 function M.getOptions()
   local s=snowWeather_core and require('snowWeather/settings').values or {}
   return {depth=M.getSnowDepth(),current=active and math.floor(depth*100+.5) or 0,
     ai=options.ai==true or (options.ai==nil and s.aiVehicles==true),
-    ploughed=options.ploughed,growth=options.growth,rate=options.rate}
+    ploughed=options.ploughed,poles=options.poles,growth=options.growth,rate=options.rate}
 end
 function M.setOption(name,value)
   if name=='rate' and finite(value) then options.rate=min(60,max(1,math.floor(value+.5)))
+  elseif name=='poles' and type(value)=='boolean' then
+    options.poles,poleError=value,false
+    if not value then poles.reset(false) end
   elseif (name=='ai' or name=='ploughed' or name=='growth') and type(value)=='boolean' then options[name]=value
   else return M.getOptions() end
   interval=0
@@ -445,6 +464,7 @@ function M.onExtensionLoaded()
       if finite(s.depthCm) then M.setDepth(s.depthCm) end
       if type(s.ai)=='boolean' then options.ai=s.ai end
       options.ploughed=s.ploughed==true
+      options.poles=s.poles~=false
       options.growth=s.growth==true
       if finite(s.rate) then options.rate=min(60,max(1,math.floor(s.rate+.5))) end
     end

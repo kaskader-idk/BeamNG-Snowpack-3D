@@ -36,13 +36,13 @@ function runTest(source){
     doc,useBridge,h,render,BngSwitch,callback=>{clock.add(callback);return callback},callback=>clock.delete(callback))
   lib.onLoad();check();assert(!messages.length,'no menu no GE calls')
   panels.push(panel);check()
-  assert(connected.size===5,'five rows')
+  assert(connected.size===6,'six rows')
   const row=[...connected][0], [caption,slider]=row.nodes
   assert(caption.nodes[0].attrs['data-v-xx']==='','scoped label')
   assert(slider.min==='0'&&slider.max==='100'&&slider.step==='1'&&slider.type==='range','range')
   assert(slider.disabled,'wait before init')
-  assert(switches.size===3 && [...switches.values()].every(s=>s.disabled),"switches wait for settings")
-  const options={depth:0,current:0,ploughed:false,growth:false,ai:false,rate:30}
+  assert(switches.size===4 && [...switches.values()].every(s=>s.disabled),"switches wait for settings")
+  const options={depth:0,current:0,ploughed:false,poles:true,growth:false,ai:false,rate:30}
   tick(options);assert(!slider.disabled&&slider.valueAsNumber===0,'0 accepted')
   check();tick(15);assert(slider.valueAsNumber===15,'changed parent')
   check()
@@ -52,9 +52,14 @@ function runTest(source){
   tick(15);assert(slider.valueAsNumber===100,'ignore stale read after edit')
   assert(messages[messages.length-1]==='snowpackLayer and snowpackLayer.setSnowDepth(100)','100 cm set')
   tick(100);assert(caption.nodes[0].textContent==='100 cm','label')
-  const [plough,ai,growth,rate]=[...connected].slice(1).map(x=>x.nodes[1])
+  const [plough,poles,ai,growth,rate]=[...connected].slice(1).map(x=>x.nodes[1])
   assert(rate.disabled && rate.value==="30","hidden rate")
-  for (const [k,e] of [["ploughed",plough],["ai",ai],["growth",growth]]){
+  assert(switches.get(poles)["aria-label"]==="Snow poles" && switches.get(poles).modelValue,"poles on by default")
+  switches.get(poles).onChange(false)
+  assert(messages.at(-1).endsWith('setOption("poles",false)'),"disable poles")
+  options.poles=false
+  tick({...options,depth:100})
+  for (const [k,e] of [["ploughed",plough],["poles",poles],["ai",ai],["growth",growth]]){
     const sw=switches.get(e)
     assert(!sw.disabled && !sw.modelValue && sw["aria-label"],"initial "+k)
     sw.onChange(true)
@@ -79,8 +84,8 @@ function runTest(source){
   row.remove();panels.pop();check()
   assert(!switches.size,"unmount switches")
   panels.push(panel);check();tick(100)
-  assert(connected.size===5&&[...connected][0].nodes[1].valueAsNumber===100,'remount')
-  lib.onLoad();assert(connected.size===5&&clock.size===1,'reload')
+  assert(connected.size===6&&[...connected][0].nodes[1].valueAsNumber===100,'remount')
+  lib.onLoad();assert(connected.size===6&&clock.size===1,'reload')
   lib.onUnload();tick(50)
   assert(!connected.size&&!clock.size&&!switches.size,'cleanup')
   return 'PASS native switches, growth on/off, stable polling, range 0..100, presets, scoped CSS, stale callback, one write/85 edits, remount, reload, unload'

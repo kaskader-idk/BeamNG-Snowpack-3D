@@ -100,6 +100,9 @@ assert(disk.rate==1)
 layer.setDepth(18)
 layer.setOption('ploughed',true)
 assert(disk.ploughed)
+assert(layer.getOptions().poles)
+layer.setOption('poles',false)
+assert(disk.poles==false)
 local nodes={a={pos=vec3(-12,0,0),radius=3.6,links={b={lanes='+-'}}},b={pos=vec3(12,0,0),radius=3.6,links={}}}
 map.getMap=function()return {nodes=nodes} end
 run(16)
@@ -141,4 +144,5 @@ layer.onExtensionUnloaded()
 layer.onExtensionLoaded()
 local o=layer.getOptions()
 assert(o.depth==18 and o.ploughed and not o.ai and not o.growth and o.rate==1)
+assert(o.poles==false)
 return 'PASS accumulation, pause, intensity, persistence, mapped roads/decks, AI budget, isolation, deactivation'
