@@ -2,7 +2,9 @@
 -- and traffic direction. BeamNG can store links on just one endpoint.
 local M={}
 local sqrt,min,max,floor=math.sqrt,math.min,math.max,math.floor
-local spacing=25
+local spacing=20
+-- Automation's mountain roads use 0.30 and 0.50, below the paved-road cutoff.
+local minDrive=.25
 local function key(i,j) return i*1048576+j end
 
 -- Some city.sites.json districts have only a localization key. Test all
@@ -26,7 +28,7 @@ local function junctions(graph)
   local cells={}
   for _,v in pairs(graph) do
     if v.degree>=3 then
-      local k=key(floor(v.x/96),floor(v.y/96))
+      local k=key(floor(v.x/100),floor(v.y/100))
       local b=cells[k] or {}
       cells[k]=b
       b[#b+1]=v
@@ -37,7 +39,7 @@ end
 
 local function clear(cells,x,y,z,r)
   local count=0
-  local i,j=floor(x/96),floor(y/96)
+  local i,j=floor(x/100),floor(y/100)
   for a=i-1,i+1 do
     for b=j-1,j+1 do
       local list=cells[key(a,b)]
@@ -45,7 +47,7 @@ local function clear(cells,x,y,z,r)
         for n=1,#list do
           local v=list[n]
           local d=(x-v.x)^2+(y-v.y)^2
-          if d<=90*90 and math.abs(z-v.z)<8 then
+          if d<=100*100 and math.abs(z-v.z)<8 then
             if d<(max(r,v.r)+4)^2 then return false end
             count=count+1
             if count>=5 then return false end
@@ -165,10 +167,10 @@ function M.plan(nodes,sites,emit,work)
         local drive=l.drivability or 1
         local a,b=graph[id] or vertex(n),graph[to] or vertex(m)
         local len=sqrt((b.x-a.x)^2+(b.y-a.y)^2)
-        if drive>=.4 and len>.1 and len<=1500 then
+        if drive>=minDrive and len>.1 and len<=1500 then
           graph[id],graph[to]=a,b
           a.degree,b.degree=a.degree+1,b.degree+1
-          if l.type~='private' and drive>=.6 and min(a.r,b.r)>=1.65 then
+          if l.type~='private' and min(a.r,b.r)>=1.5 then
             local ra,rb=l.inRadius,l.outRadius
             if l.inNode==to then ra,rb=rb,ra end
             local e={a=a,b=b,len=len,ra=ra or a.r,rb=rb or b.r,oneWay=l.oneWay}

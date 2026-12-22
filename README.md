@@ -28,7 +28,7 @@ Die Erweiterung speichert die eigenen Optionen in `settings/snowpack3D.json` im 
 
 ### Schneestangen außerorts (#26)
 
-Auf Landstraßen steht ungefähr alle 25 m eine Stange, abwechselnd links und rechts. Damit liegen auf derselben Seite etwa 50 m zwischen den Stangen. Die Mod folgt dem Straßenverlauf über Kartensegmente hinweg. Auf geteilten Straßen sucht sie die beiden äußeren Ränder. An Abzweigungen, in Tunneln und an ungeeigneten Böschungen können größere Lücken entstehen.
+Auf Landstraßen und befahrbaren Schotterwegen steht ungefähr alle 20 m eine Stange, abwechselnd links und rechts. Damit liegen auf derselben Seite etwa 40 m zwischen den Stangen. Die Mod folgt dem Straßenverlauf über Kartensegmente hinweg. Auf geteilten Straßen sucht sie die beiden äußeren Ränder. An Abzweigungen, in Tunneln und an ungeeigneten Böschungen können größere Lücken entstehen.
 
 Die Mod nutzt die Ortsgrenzen der Karte und die Dichte der Kreuzungen. Unvollständige Kartendaten können zu einzelnen Stangen im Ort oder fehlenden Stangen auf dem Land führen. Ohne Navigationsnetz bleiben die Stangen aus. Die 2,10 m hohen Stangen sind rein optisch. Die Mod lädt sie in Gruppen um die Kamera. Mit `dump(snowpackLayer.status().poles)` lassen sich die geplanten Positionen und die Zahl der geladenen Stangen und Gruppen prüfen.
 
